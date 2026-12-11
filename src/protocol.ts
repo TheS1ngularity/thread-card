@@ -1,7 +1,22 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 
-/** One step of the plan the agent wrote down as a checklist. */
-export type Step = { text: string; status: 'done' | 'current' | 'todo' }
+/**
+ * One step of the plan the agent wrote down as a checklist. `depth` is 0 for a step of the plan
+ * and 1 or more for a side track that hangs under the step before it.
+ */
+export type Step = { text: string; status: 'done' | 'current' | 'todo'; depth: number }
+
+/** What the workspace's git checkout has changed. */
+export type Changes = {
+  branch: string
+  /** The branch the numbers compare against, such as `origin/main`; null when none was found. */
+  base: string | null
+  files: number
+  added: number
+  removed: number
+  /** Files changed or new and not committed; null when git could not say. */
+  uncommitted: number | null
+}
 
 /** What the panel shows for the chat thread that is selected in Orca. */
 export type ThreadCard = {
@@ -13,6 +28,16 @@ export type ThreadCard = {
   agent: string | null
   /** Orca's state for the latest turn: `working`, `waiting`, `blocked`, `done`, or null. */
   state: string | null
+  /** When the thread reached this state (ms since the epoch); null while it works or when unknown. */
+  stateSince: number | null
+  /** When the thread was started. */
+  startedAt: number | null
+  /** When the person last had this thread open before this visit; null when not known. */
+  lastOpened: number | null
+  /** The newest error of the latest turn, when it had one. */
+  lastError: string | null
+  /** The workspace's git changes; null for a workspace on another machine or without git. */
+  changes: Changes | null
   /** True until the thread's history has been read once. */
   loading: boolean
   /** A question the agent asked that has no answer yet. */
@@ -47,5 +72,7 @@ declare module 'orca' {
   interface PluginRequests {
     /** The card of the selected thread. `force` reads its history again before answering. */
     'card.get': { input: { force?: boolean }; output: CardState }
+    /** Copies a drafted message to the clipboard, for the person to paste and send themselves. */
+    'draft.copy': { input: { text: string }; output: { copied: boolean } }
   }
 }

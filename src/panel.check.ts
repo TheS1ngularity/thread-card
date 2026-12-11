@@ -7,9 +7,11 @@ export default defineCheck({
   done: { requests: { 'card.get': samples.done } },
   working: { requests: { 'card.get': samples.working } },
   question: { requests: { 'card.get': samples.question } },
+  failed: { requests: { 'card.get': samples.failed } },
   loading: { requests: { 'card.get': samples.loading } },
   problem: { requests: { 'card.get': samples.problem } },
   noSteps: { requests: { 'card.get': samples.noSteps } },
+  sideTrack: { requests: { 'card.get': samples.sideTrack } },
   allDone: { requests: { 'card.get': samples.allDone } },
   notAChat: { requests: { 'card.get': samples.notAChat } },
   unreadable: { requests: { 'card.get': samples.unreadable } }

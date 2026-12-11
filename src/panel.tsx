@@ -3,10 +3,13 @@
 import {
   atom,
   Badge,
+  Button,
   Callout,
   Collapsible,
   EmptyState,
   IconButton,
+  List,
+  ListItem,
   Markdown,
   plugin,
   read,
@@ -17,14 +20,20 @@ import {
   Spinner,
   Stack,
   Text,
-  type PanelContext
+  Tree,
+  type PanelContext,
+  type TreeItem
 } from 'orca'
-import type { CardState, Step, ThreadCard } from './protocol.ts'
+import { draftFor } from './draft.ts'
+import type { CardState, Changes, Step, ThreadCard } from './protocol.ts'
 
 /** What the worker last answered; null until it does. */
 const card = atom<CardState | null>(null)
 /** Why the worker could not be asked, when it could not. */
 const failure = atom<string | null>(null)
+
+/** The message drafted by the last press on a step, until it is dismissed. */
+const draft = atom<{ text: string; copied: boolean } | null>(null)
 
 /** How often the panel asks which thread is selected, while it is in view. */
 const ASK_EVERY_MS = 1_000
@@ -67,7 +76,7 @@ function snippet(value: string): string {
 }
 
 function stateBadge(thread: ThreadCard) {
-  if (thread.question || thread.state === 'waiting' || thread.state === 'blocked') {
+  if (needsYou(thread)) {
     return <Badge tone="warning">Needs you</Badge>
   }
   if (thread.state === 'working') {
@@ -81,29 +90,155 @@ function stateBadge(thread: ThreadCard) {
 
 const STEP_MARK: Record<Step['status'], string> = { done: '✓', current: '▸', todo: '○' }
 
-function stepRow(step: Step) {
+/** The flat, depth-marked steps as the nested items a Tree draws; keys are positions in `steps`. */
+export function stepTree(steps: readonly Step[]): TreeItem[] {
+  const roots: (TreeItem & { children: TreeItem[] })[] = []
+  const open: { depth: number; item: TreeItem & { children: TreeItem[] } }[] = []
+  steps.forEach((step, index) => {
+    const item = { key: String(index), label: `${STEP_MARK[step.status]} ${step.text}`, children: [] }
+    while (open.length > 0 && open[open.length - 1].depth >= step.depth) {
+      open.pop()
+    }
+    ;(open.length > 0 ? open[open.length - 1].item.children : roots).push(item)
+    open.push({ depth: step.depth, item })
+  })
+  return roots
+}
+
+/** Drafts the next message about one step and puts it on the clipboard; nothing is sent. */
+async function draftStep(steps: readonly Step[], key: string): Promise<void> {
+  const text = draftFor(steps, Number(key))
+  if (text === null) {
+    return
+  }
+  let copied = false
+  try {
+    copied = (await plugin.request('draft.copy', { text })).copied
+  } catch {
+    copied = false
+  }
+  set(draft, { text, copied })
+}
+
+function draftNote() {
+  const drafted = read(draft)
+  if (drafted === null) {
+    return null
+  }
   return (
-    <Row gap="xs" align="start">
-      <Text size="sm" tone={step.status === 'current' ? 'accent' : 'neutral'} muted={step.status !== 'current'}>
-        {STEP_MARK[step.status]}
-      </Text>
-      <Text
-        size="sm"
-        muted={step.status !== 'current'}
-        weight={step.status === 'current' ? 'medium' : 'regular'}
-      >
-        {step.text}
-      </Text>
-    </Row>
+    <Callout
+      tone={drafted.copied ? 'accent' : 'warning'}
+      title={drafted.copied ? 'Message copied: paste it into the chat' : 'Could not copy: select the message here'}
+    >
+      <Stack gap="xs">
+        <Text size="sm">{drafted.text}</Text>
+        <Row justify="end">
+          <Button variant="ghost" size="xs" onPress={() => set(draft, null)}>
+            Dismiss
+          </Button>
+        </Row>
+      </Stack>
+    </Callout>
   )
 }
 
-function stepsRow(steps: readonly Step[]) {
-  const done = steps.filter((step) => step.status === 'done').length
+function progressRow(steps: readonly Step[]) {
+  const plan = steps.filter((step) => step.depth === 0)
+  const done = plan.filter((step) => step.status === 'done').length
+  // The innermost step in progress is where the work is; highlight it.
+  const current = steps.map((step) => step.status).lastIndexOf('current')
   return (
-    <Collapsible title="Steps" description={`${done} of ${steps.length} done`} defaultOpen>
-      <Stack gap="xs">{steps.map(stepRow)}</Stack>
+    <Collapsible title="Progress" description={`${done} of ${plan.length} done`} defaultOpen>
+      <Stack gap="xs">
+        <Tree
+          label="Steps of the plan"
+          items={stepTree(steps)}
+          selected={current < 0 ? undefined : String(current)}
+          defaultExpanded={steps.map((_, index) => String(index))}
+          onSelect={({ key }) => draftStep(steps, key)}
+          onAction={({ key }) => draftStep(steps, key)}
+        />
+        <Text muted size="xs">
+          Press a step to draft your next message about it.
+        </Text>
+        {draftNote()}
+      </Stack>
     </Collapsible>
+  )
+}
+
+/** Whether the thread waits on the person. */
+function needsYou(thread: ThreadCard): boolean {
+  return thread.question !== null || thread.state === 'waiting' || thread.state === 'blocked'
+}
+
+/** How long the thread has been in its state, in words; null while it works or when unknown. */
+function sincePhrase(thread: ThreadCard) {
+  if (thread.stateSince === null) {
+    return null
+  }
+  if (needsYou(thread)) {
+    return ['Waiting on you for ', <RelativeTime at={thread.stateSince} format="duration" muted />]
+  }
+  if (thread.state === 'done') {
+    return ['Finished ', <RelativeTime at={thread.stateSince} format="short" muted />]
+  }
+  return null
+}
+
+function startedPhrase(thread: ThreadCard) {
+  return thread.startedAt === null
+    ? null
+    : ['Started ', <RelativeTime at={thread.startedAt} format="short" muted />]
+}
+
+/** "claude · Waiting on you for 3h", "claude · Finished 3h ago", else "claude · Started 8h ago". */
+function stateLine(thread: ThreadCard) {
+  const phrase = sincePhrase(thread) ?? startedPhrase(thread)
+  return [thread.agent ?? 'Agent', phrase === null ? null : ' · ', phrase]
+}
+
+/** "Started 2d ago · Last opened 20h ago": whatever the first line did not already say. */
+function timesLine(thread: ThreadCard) {
+  const started = sincePhrase(thread) === null ? null : startedPhrase(thread)
+  const opened =
+    thread.lastOpened === null
+      ? null
+      : ['Last opened ', <RelativeTime at={thread.lastOpened} format="short" muted />]
+  if (started === null && opened === null) {
+    return null
+  }
+  return (
+    <Text muted size="xs">
+      {started}
+      {started !== null && opened !== null ? ' · ' : null}
+      {opened}
+    </Text>
+  )
+}
+
+/** One line on what the checkout changed, in words: "3 files, +126 −8 vs origin/main · 2 uncommitted". */
+export function changesLine(changes: Changes): string {
+  const parts: string[] = []
+  if (changes.base !== null) {
+    parts.push(
+      changes.files === 0
+        ? `No changes vs ${changes.base}`
+        : `${changes.files} ${changes.files === 1 ? 'file' : 'files'}, +${changes.added} −${changes.removed} vs ${changes.base}`
+    )
+  }
+  if (changes.uncommitted !== null) {
+    parts.push(changes.uncommitted === 0 ? 'nothing uncommitted' : `${changes.uncommitted} uncommitted`)
+  }
+  const line = parts.join(' · ')
+  return line.charAt(0).toUpperCase() + line.slice(1)
+}
+
+function changesRow(changes: Changes) {
+  return (
+    <List label="Workspace changes">
+      <ListItem icon="branch" title={changes.branch} description={changesLine(changes)} />
+    </List>
   )
 }
 
@@ -117,11 +252,7 @@ function threadCard(thread: ThreadCard) {
         {stateBadge(thread)}
       </Row>
       <Row justify="between" align="center" gap="sm">
-        <Text muted size="xs">
-          {thread.agent ?? 'Agent'}
-          {thread.readAt === null ? '' : ' · read '}
-          {thread.readAt === null ? null : <RelativeTime at={thread.readAt} muted />}
-        </Text>
+        <Text muted size="xs">{stateLine(thread)}</Text>
         <IconButton
           icon="refresh"
           label="Read this thread again"
@@ -131,9 +262,15 @@ function threadCard(thread: ThreadCard) {
           onPress={() => ask(true)}
         />
       </Row>
+      {timesLine(thread)}
       {thread.problem ? (
         <Callout tone="warning" title="Could not read this thread">
           <Text size="sm">{thread.problem}</Text>
+        </Callout>
+      ) : null}
+      {thread.lastError ? (
+        <Callout tone="danger" title="Last error" icon="error">
+          <Text size="sm">{thread.lastError}</Text>
         </Callout>
       ) : null}
       {thread.question ? (
@@ -150,7 +287,8 @@ function threadCard(thread: ThreadCard) {
         </Row>
       ) : null}
       {thread.loading ? <Skeleton lines={3} label="Reading the thread" /> : null}
-      {thread.steps.length > 0 ? stepsRow(thread.steps) : null}
+      {thread.steps.length > 0 ? progressRow(thread.steps) : null}
+      {thread.changes ? changesRow(thread.changes) : null}
       {thread.lastUser ? (
         <Collapsible title="You last asked" description={snippet(thread.lastUser)}>
           <Stack gap="sm">

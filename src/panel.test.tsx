@@ -34,8 +34,71 @@ test('lists the steps with how many are done, and leaves the row out without a p
   assert.deepEqual(view.warnings, [])
   await view.unmount()
   view = await shown(samples.noSteps)
-  assert.equal(drawn(view).includes('Steps'), false)
+  assert.equal(drawn(view).includes('Progress'), false)
   await view.unmount()
+})
+
+test('nests side tracks under their step and counts only the steps of the plan', async () => {
+  const view = await shown(samples.sideTrack)
+  assert.ok(drawn(view).includes('1 of 4 done'))
+  assert.deepEqual(
+    panel.stepTree(samples.sideTrack.steps).map((item) => (item.children ?? []).length),
+    [0, 2, 0, 0]
+  )
+  assert.equal(panel.stepTree(samples.sideTrack.steps)[1].children?.[1].children?.[0].label, '○ Rounding in the totals query')
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  await view.unmount()
+})
+
+test('pressing a step drafts a message and copies it, without sending anything', async () => {
+  const copied: string[] = []
+  const host = mockHost({
+    requests: {
+      'card.get': () => samples.done,
+      'draft.copy': ({ text }) => (copied.push(text), { copied: true })
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.selectItem({ type: 'Tree' }, '3')
+  assert.equal(copied.length, 1)
+  assert.match(copied[0], /^Let's move on to "Update the user guide"\./)
+  assert.match(copied[0], /where "Test an empty report" stands/)
+  assert.ok(drawn(view).includes('Message copied'))
+  await view.press({ text: 'Dismiss' })
+  assert.equal(drawn(view).includes('Message copied'), false)
+  assert.deepEqual(host.calls.filter((call) => !call.method.startsWith('plugin.')), [])
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('says how long it waits or when it finished, and when you last opened it', async () => {
+  let view = await shown(samples.question)
+  assert.ok(drawn(view).includes('Waiting on you for '))
+  assert.ok(drawn(view).includes('Last opened '))
+  await view.unmount()
+  view = await shown(samples.done)
+  assert.ok(drawn(view).includes('Finished '))
+  await view.unmount()
+  view = await shown(samples.working)
+  assert.equal(drawn(view).includes('Finished '), false)
+  await view.unmount()
+})
+
+test('shows the branch and its changes in one row, and the last error when there is one', async () => {
+  let view = await shown(samples.done)
+  assert.ok(drawn(view).includes('reports-csv-export'))
+  assert.ok(drawn(view).includes('3 files, +126 −8 vs origin/main · 2 uncommitted'))
+  assert.equal(drawn(view).includes('Last error'), false)
+  assert.deepEqual(view.warnings, [])
+  await view.unmount()
+  view = await shown(samples.failed)
+  assert.ok(drawn(view).includes('Last error'))
+  assert.ok(drawn(view).includes('Nothing uncommitted'))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+  assert.equal(panel.changesLine({ branch: 'b', base: 'main', files: 1, added: 2, removed: 0, uncommitted: null }), '1 file, +2 −0 vs main')
+  assert.equal(panel.changesLine({ branch: 'b', base: 'main', files: 0, added: 0, removed: 0, uncommitted: 0 }), 'No changes vs main · nothing uncommitted')
 })
 
 test('puts an open question first and says it needs you', async () => {

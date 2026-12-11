@@ -1,8 +1,11 @@
 // The card logic with made-up sources: no Orca, no files, no CLI.
 import { assert, test } from 'orca/testing'
 import { createCards } from './cards.ts'
-import { cliCommand, readHistory, stepsIn, summarize, type History } from './history.ts'
-import { pickSelected, userDataDir, type Selected } from './selected-thread.ts'
+import { clipboardTools } from './clipboard.ts'
+import { draftFor } from './draft.ts'
+import { parseShortstat, readChanges } from './git.ts'
+import { cliCommand, readHistory, readStateSince, stepsIn, summarize, type History } from './history.ts'
+import { localPath, pickSelected, userDataDir, type Selected } from './selected-thread.ts'
 
 const A = '11111111-2222-4333-8444-555555555555'
 const B = '66666666-7777-4888-9999-aaaaaaaaaaaa'
@@ -11,10 +14,14 @@ const chat = (sessionId: string, title: string): Selected => ({
   sessionId,
   title,
   agent: 'claude',
-  hostId: 'local'
+  hostId: 'local',
+  workspacePath: null,
+  startedAt: 500,
+  openedAt: {}
 })
 const history = (over: Partial<History> = {}): History => ({
   limited: false,
+  lastError: null,
   steps: [],
   agent: 'claude',
   state: 'done',
@@ -149,7 +156,10 @@ test('picks the selected chat out of Orca state, preferring a custom label', () 
     sessionId: A,
     title: 'Auto title',
     agent: 'codex',
-    hostId: null
+    hostId: null,
+    workspacePath: '/repo',
+    startedAt: null,
+    openedAt: {}
   })
   const renamed = parts({ [local('unifiedTabs')]: [{ ...chatTab, customLabel: 'Mine' }] })
   assert.equal((pickSelected(renamed) as { title: string }).title, 'Mine')
@@ -167,7 +177,16 @@ test('finds the selected chat of a workspace that runs on a paired Orca', () => 
       { id: `structured-agent-session-${B}`, entityId: B, contentType: 'agent-session', label: 'Far away', executionHostId: HOST }
     ]
   })
-  assert.deepEqual(pickSelected(remote), { kind: 'chat', sessionId: B, title: 'Far away', agent: null, hostId: HOST })
+  assert.deepEqual(pickSelected(remote), {
+    kind: 'chat',
+    sessionId: B,
+    title: 'Far away',
+    agent: null,
+    hostId: HOST,
+    workspacePath: null,
+    startedAt: null,
+    openedAt: {}
+  })
 })
 
 test('a terminal tab, no tab, no workspace or an odd layout is not a chat', () => {
@@ -206,6 +225,7 @@ test('boils a history down: last messages, open question, running tool', () => {
   )
   assert.deepEqual(summary, {
     limited: false,
+    lastError: null,
     steps: [],
     agent: 'claude',
     state: 'working',
@@ -252,9 +272,9 @@ test('reads a checklist: done, in progress, and the first open step as current',
   assert.deepEqual(
     stepsIn('Plan:\n- [x] **Scaffold** the folder\n- [ ] Write `worker.ts`\n- [ ] Ship'),
     [
-      { text: 'Scaffold the folder', status: 'done' },
-      { text: 'Write worker.ts', status: 'current' },
-      { text: 'Ship', status: 'todo' }
+      { text: 'Scaffold the folder', status: 'done', depth: 0 },
+      { text: 'Write worker.ts', status: 'current', depth: 0 },
+      { text: 'Ship', status: 'todo', depth: 0 }
     ]
   )
   assert.deepEqual(
@@ -277,10 +297,13 @@ test('takes the newest checklist of the thread, and keeps a plan that scrolled o
     { kind: 'message', role: 'assistant', text: 'No list in this one.' }
   ]
   assert.deepEqual(summarize(read(entries)).steps, [
-    { text: 'new a', status: 'done' },
-    { text: 'new b', status: 'current' }
+    { text: 'new a', status: 'done', depth: 0 },
+    { text: 'new b', status: 'current', depth: 0 }
   ])
-  const plan = [{ text: 'a', status: 'done' as const }, { text: 'b', status: 'current' as const }]
+  const plan = [
+    { text: 'a', status: 'done' as const, depth: 0 },
+    { text: 'b', status: 'current' as const, depth: 0 }
+  ]
   let next = history({ steps: plan })
   const cards = createCards({ selected: async () => chat(A, 'Plan'), history: async () => next, now: () => 0 })
   await cards.get(true)
@@ -290,4 +313,164 @@ test('takes the newest checklist of the thread, and keeps a plan that scrolled o
   next = history({ steps: [], limited: false })
   card = await cards.get(true)
   assert.deepEqual(card.kind === 'thread' && card.steps, [])
+})
+
+test('an indented box is a side track of the step above it', () => {
+  const steps = stepsIn(
+    ['- [x] one', '- [ ] two', '  - [x] detour a', '  - [ ] detour b', '      - [ ] deeper', '- [ ] three', '\t- [ ] tabbed'].join('\n')
+  )
+  assert.deepEqual(
+    steps.map((step) => [step.text, step.depth, step.status]),
+    [
+      ['one', 0, 'done'],
+      ['two', 0, 'current'],
+      ['detour a', 1, 'done'],
+      ['detour b', 1, 'current'],
+      ['deeper', 2, 'current'],
+      ['three', 0, 'todo'],
+      ['tabbed', 1, 'todo']
+    ]
+  )
+  // An explicit mark wins: nothing else is guessed to be current.
+  assert.deepEqual(
+    stepsIn('- [ ] one\n  - [~] side\n- [ ] two').map((step) => step.status),
+    ['todo', 'current', 'todo']
+  )
+})
+
+test('drafts the next message from where the plan stands', () => {
+  const steps = stepsIn('- [x] one\n- [ ] two\n  - [ ] detour\n- [ ] three')
+  assert.equal(draftFor(steps, 0), 'About the finished step "one": remind me briefly what was done and how it was checked.')
+  assert.match(draftFor(steps, 1) ?? '', /^Let's continue with the step in progress, "two"\. First say/)
+  assert.match(draftFor(steps, 2) ?? '', /"detour" \(a side track of "two"\)/)
+  assert.equal(draftFor(steps, 3), 'Let\'s move on to "three". Before switching, say in one sentence where "detour" stands.')
+  assert.equal(draftFor(steps, 9), null)
+  assert.equal(draftFor(stepsIn('- [x] a\n- [x] b'), 1)?.startsWith('About the finished step "b"'), true)
+})
+
+test('knows a clipboard tool for each system', () => {
+  assert.match(clipboardTools('win32', { SystemRoot: 'C:\\Windows' })[0].file, /System32[\\/]clip\.exe$/)
+  assert.equal(clipboardTools('darwin', {})[0].file, '/usr/bin/pbcopy')
+  assert.equal(clipboardTools('linux', { WAYLAND_DISPLAY: 'wayland-0' })[0].file, 'wl-copy')
+  assert.equal(clipboardTools('linux', {})[0].file, 'xclip')
+  assert.equal(clipboardTools('win32', {})[0].encode('é').length, 2)
+})
+
+test('reads start and open times of the tabs, and the folder of a local workspace only', () => {
+  const timed = parts({
+    [local('unifiedTabs')]: [
+      { ...chatTab, createdAt: 1000, lastFocusedAt: 5000 },
+      { id: `structured-agent-session-${B}`, entityId: B, contentType: 'agent-session', lastFocusedAt: 3000 },
+      { id: 'term-1', entityId: 'term-1', contentType: 'terminal', lastFocusedAt: 4000 }
+    ]
+  })
+  const picked = pickSelected(timed)
+  assert.equal(picked.kind === 'chat' && picked.startedAt, 1000)
+  assert.deepEqual(picked.kind === 'chat' && picked.openedAt, { [A]: 5000, [B]: 3000 })
+  assert.equal(localPath('id::E:/work/repo', 'local'), 'E:/work/repo')
+  assert.equal(localPath('id::/home/u/repo', null), '/home/u/repo')
+  assert.equal(localPath('id::/home/u/repo', 'runtime:host-1'), null)
+  assert.equal(localPath('id:://wsl.localhost/Ubuntu/home/u/repo', 'local'), null)
+  assert.equal(localPath('no-path-here', 'local'), null)
+})
+
+test('shows when you last opened a thread, from before this visit', async () => {
+  let selected: Selected = { ...chat(A, 'First'), openedAt: { [A]: 9000, [B]: 4000 } }
+  const cards = createCards({ selected: async () => selected, history: async () => history(), now: () => 10_000 })
+  // Nothing is known about the thread the plugin starts on: its stamp is this visit.
+  let card = await cards.get()
+  assert.equal(card.kind === 'thread' && card.lastOpened, null)
+  selected = { ...chat(B, 'Second'), openedAt: { [A]: 9000, [B]: 9500 } }
+  card = await cards.get()
+  assert.equal(card.kind === 'thread' && card.lastOpened, 4000)
+  selected = { ...chat(A, 'First'), openedAt: { [A]: 9900, [B]: 9500 } }
+  card = await cards.get()
+  assert.equal(card.kind === 'thread' && card.lastOpened, 9000)
+  await cards.idle()
+})
+
+test('adds when the state began and the git changes, and asks git less often', async () => {
+  let now = 1_000
+  let state = 'done'
+  const asked: string[] = []
+  const changes = { branch: 'b', base: 'origin/main', files: 1, added: 2, removed: 3, uncommitted: 0 }
+  const cards = createCards({
+    selected: async () => ({ ...chat(A, 'Git'), workspacePath: '/repo' }),
+    history: async () => history({ state }),
+    stateSince: async () => (asked.push('since'), 700),
+    changes: async (path) => (asked.push(`git ${path}`), changes),
+    now: () => now
+  })
+  let card = await cards.get(true)
+  assert.equal(card.kind === 'thread' && card.stateSince, 700)
+  assert.deepEqual(card.kind === 'thread' && card.changes, changes)
+  assert.deepEqual(asked.sort(), ['git /repo', 'since'])
+  // While the agent works Orca's stamp moves all the time, so it is not asked for or shown.
+  state = 'working'
+  now += 5_000
+  card = await cards.get(true)
+  assert.equal(card.kind === 'thread' && card.stateSince, null)
+  assert.deepEqual(card.kind === 'thread' && card.changes, changes)
+  assert.equal(asked.length, 2)
+  now += 15_000
+  await cards.get(true)
+  assert.deepEqual(asked.slice(2), ['git /repo'])
+})
+
+test('a failing git or state lookup leaves the rest of the card alone', async () => {
+  const cards = createCards({
+    selected: async () => ({ ...chat(A, 'Git'), workspacePath: '/repo' }),
+    history: async () => history(),
+    stateSince: async () => { throw new Error('no') },
+    changes: async () => { throw new Error('no') },
+    now: () => 1_000
+  })
+  const card = await cards.get(true)
+  assert.equal(card.kind === 'thread' && card.problem, null)
+  assert.equal(card.kind === 'thread' && card.changes, null)
+  assert.equal(card.kind === 'thread' && card.lastAssistant, 'hi')
+})
+
+test('an error counts only while nothing was asked after it', () => {
+  const failed = [
+    { kind: 'message', role: 'user', text: 'go' },
+    { kind: 'error', text: 'API Error: timed out' },
+    { kind: 'tool', name: 'Bash', state: 'completed' }
+  ]
+  assert.equal(summarize(read(failed)).lastError, 'API Error: timed out')
+  assert.equal(summarize(read([...failed, { kind: 'message', role: 'user', text: 'again' }])).lastError, null)
+})
+
+test('reads when the state began from the place Orca shows, and nothing from a bad answer', async () => {
+  const shown = async () => JSON.stringify({ ok: true, result: { places: [{ updatedAt: 1234 }] } })
+  assert.equal(await readStateSince(A, null, shown), 1234)
+  assert.equal(await readStateSince(A, null, async () => JSON.stringify({ ok: true, result: { places: [] } })), null)
+  assert.equal(await readStateSince(A, null, async () => 'not json'), null)
+  const calls: (readonly string[])[] = []
+  await readStateSince(A, 'runtime:host-1', async (args) => (calls.push(args), '{}'))
+  assert.deepEqual(calls, [['agent', 'show', `orca_session_id:${A}`, '--environment', 'host-1', '--json']])
+})
+
+test('reads branch, changes against the main branch and uncommitted files from git answers', async () => {
+  assert.deepEqual(parseShortstat(' 3 files changed, 26 insertions(+), 1 deletion(-)\n'), { files: 3, added: 26, removed: 1 })
+  assert.deepEqual(parseShortstat(' 1 file changed, 2 deletions(-)'), { files: 1, added: 0, removed: 2 })
+  assert.deepEqual(parseShortstat(''), { files: 0, added: 0, removed: 0 })
+  const answers: Record<string, string | null> = {
+    'rev-parse --abbrev-ref HEAD': 'feature\n',
+    'symbolic-ref --quiet --short refs/remotes/origin/HEAD': null,
+    'rev-parse --verify --quiet origin/main^{commit}': null,
+    'rev-parse --verify --quiet origin/master^{commit}': 'abc\n',
+    'diff --shortstat --no-ext-diff --no-textconv --merge-base origin/master': ' 2 files changed, 5 insertions(+)\n',
+    'status --porcelain=v1 --untracked-files=normal': ' M a.txt\n?? b.txt\n'
+  }
+  const run = async (_cwd: string, args: readonly string[]) => answers[args.join(' ')] ?? null
+  assert.deepEqual(await readChanges('/repo', run), {
+    branch: 'feature',
+    base: 'origin/master',
+    files: 2,
+    added: 5,
+    removed: 0,
+    uncommitted: 2
+  })
+  assert.equal(await readChanges('/not-a-repo', async () => null), null)
 })

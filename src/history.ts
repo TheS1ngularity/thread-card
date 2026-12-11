@@ -8,6 +8,8 @@ import type { Step } from './protocol.ts'
 export type History = {
   /** True when the thread has more entries than the read returned. */
   limited: boolean
+  /** The newest error of the latest turn, when it had one. */
+  lastError: string | null
   steps: Step[]
   agent: string | null
   state: string | null
@@ -30,9 +32,12 @@ const MESSAGE_CHARS = 4000
 const EARLIER_CHARS = 400
 const EARLIER_COUNT = 3
 const STEP_CHARS = 160
+const ERROR_CHARS = 600
 const STEP_COUNT = 30
 /** A Markdown task-list line: `- [ ] todo`, `- [x] done`, `1. [~] in progress`. */
-const TASK = /^\s*(?:[-*+]|\d+[.)])\s+\[([ xX~>/-])\]\s+(\S.*)$/
+const TASK = /^(\s*)(?:[-*+]|\d+[.)])\s+\[([ xX~>/-])\]\s+(\S.*)$/
+/** Side tracks deeper than this are shown at this depth. */
+const MAX_DEPTH = 3
 const FENCE = /^\s*(```|~~~)/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -49,12 +54,15 @@ export function clip(value: string, limit: number): string {
 }
 
 /**
- * The checklist in one message, or none. Lines inside code fences do not count, so a reply that
- * only shows what a checklist looks like is not taken for a plan. Without a step marked as in
- * progress (`[~]`, `[>]`, `[/]` or `[-]`), the first open step is the current one.
+ * The checklist in one message, or none. An indented box is a side track of the step above it.
+ * Lines inside code fences do not count, so a reply that only shows what a checklist looks like
+ * is not taken for a plan. Without a step marked as in progress (`[~]`, `[>]`, `[/]` or `[-]`),
+ * the first open step is the current one, and so is the first open side track under it.
  */
 export function stepsIn(message: string): Step[] {
   const steps: Step[] = []
+  /** The indents of the step being read and of the steps it hangs under, outermost first. */
+  const indents: number[] = []
   let fenced = false
   for (const line of message.split(/\r?\n/)) {
     if (FENCE.test(line)) {
@@ -62,20 +70,43 @@ export function stepsIn(message: string): Step[] {
       continue
     }
     const task = fenced ? null : TASK.exec(line)
-    if (task) {
-      const mark = task[1].toLowerCase()
-      steps.push({
-        text: clip(task[2].replace(/\*\*|__|`/g, '').trim(), STEP_CHARS),
-        status: mark === 'x' ? 'done' : mark === ' ' ? 'todo' : 'current'
-      })
+    if (!task) {
+      continue
     }
+    const indent = task[1].replace(/\t/g, '    ').length
+    while (indents.length > 0 && indent <= indents[indents.length - 1]) {
+      indents.pop()
+    }
+    indents.push(indent)
+    const mark = task[2].toLowerCase()
+    steps.push({
+      text: clip(task[3].replace(/\*\*|__|`/g, '').trim(), STEP_CHARS),
+      status: mark === 'x' ? 'done' : mark === ' ' ? 'todo' : 'current',
+      depth: Math.min(indents.length - 1, MAX_DEPTH)
+    })
   }
   if (steps.length < 2) {
     return []
   }
-  const firstOpen = steps.find((step) => step.status === 'todo')
-  if (firstOpen && !steps.some((step) => step.status === 'current')) {
-    firstOpen.status = 'current'
+  if (!steps.some((step) => step.status === 'current')) {
+    // Walk down from the first open step: it is current, and so is the first open step under it.
+    let from = 0
+    let depth = -1
+    for (;;) {
+      let found = -1
+      for (let i = from; i < steps.length && steps[i].depth > depth; i++) {
+        if (steps[i].status === 'todo') {
+          found = i
+          break
+        }
+      }
+      if (found < 0) {
+        break
+      }
+      steps[found].status = 'current'
+      depth = steps[found].depth
+      from = found + 1
+    }
   }
   return steps.slice(0, STEP_COUNT)
 }
@@ -104,8 +135,12 @@ export function summarize(output: unknown): History {
       .reverse()
       .map(stepsIn)
       .find((found) => found.length > 0) ?? []
+  // An error counts while nothing was asked after it: an older one belongs to a turn that is over.
+  const lastUserAt = entries.map((entry) => entry.kind === 'message' && entry.role === 'user').lastIndexOf(true)
+  const failed = entries.slice(lastUserAt + 1).reverse().find((entry) => entry.kind === 'error')
   return {
     limited: result.limited === true,
+    lastError: failed ? clip(text(failed.text) ?? 'The agent reported an error.', ERROR_CHARS) : null,
     steps,
     agent: text(result.agent),
     state,
@@ -204,4 +239,30 @@ export async function readHistory(
     throw new Error(message ?? 'Orca could not read this thread.')
   }
   return summarize(output)
+}
+
+/**
+ * When the thread reached its present state, as Orca records it (`orca agent show`); null when
+ * Orca does not say. While an agent works this moves with every step, so callers skip it then.
+ */
+export async function readStateSince(
+  sessionId: string,
+  hostId: string | null = null,
+  run: CliRunner = runCli
+): Promise<number | null> {
+  if (!SESSION_ID.test(sessionId)) {
+    return null
+  }
+  const paired = hostId ? PAIRED_HOST.exec(hostId) : null
+  try {
+    const output: unknown = JSON.parse(
+      await run(['agent', 'show', `orca_session_id:${sessionId}`, ...(paired ? ['--environment', paired[1]] : []), '--json'])
+    )
+    const result = isRecord(output) && isRecord(output.result) ? output.result : null
+    const places = result && Array.isArray(result.places) ? result.places.filter(isRecord) : []
+    const at = places[0]?.updatedAt
+    return typeof at === 'number' && at > 0 ? at : null
+  } catch {
+    return null
+  }
 }

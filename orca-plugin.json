@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "thread-card",
   "name": "Thread Card",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A compact sidebar card for the chat thread you have selected: its state, what you last asked, what the agent last said, and any question waiting on you.",
   "license": "MIT",
   "engines": {

@@ -15,6 +15,12 @@ export type Selected =
       agent: string | null
       /** The Orca host that runs the thread: `local`, `runtime:<id>` for a paired Orca, or null. */
       hostId: string | null
+      /** The workspace's folder, when it is on this machine. */
+      workspacePath: string | null
+      /** When the thread was started (ms since the epoch). */
+      startedAt: number | null
+      /** When each chat of the workspace was last opened, by session id; the selected one included. */
+      openedAt: Record<string, number>
     }
   | { kind: 'other'; detail: string }
   | { kind: 'unreadable'; detail: string }
@@ -61,6 +67,21 @@ function text(value: unknown): string | null {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
 }
 
+function time(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null
+}
+
+/**
+ * The folder of a workspace id (`<project id>::<path>`), when Orca on this machine can reach it
+ * as a plain local folder: not on another host, and not inside WSL.
+ */
+export function localPath(workspace: string, host: string | null): string | null {
+  const path = workspace.includes('::') ? workspace.slice(workspace.indexOf('::') + 2) : ''
+  const local = host === null || host === 'local'
+  const plain = /^(?:[A-Za-z]:[\\/]|\/)/.test(path) && !/^[\\/]{2}wsl/i.test(path)
+  return local && plain ? path : null
+}
+
 /** Picks the selected chat out of Orca's workspace state. Pure: `part` does the reading. */
 export function pickSelected(part: PartReader): Selected {
   const workspace = part(LOCAL, ['activeWorktreeId'])
@@ -86,7 +107,8 @@ export function pickSelected(part: PartReader): Selected {
   if (typeof tabId !== 'string' || tabId === '') {
     return { kind: 'other', detail: 'No chat thread is selected.' }
   }
-  const tab = records(read('unifiedTabs')).find((item) => item.id === tabId)
+  const tabs = records(read('unifiedTabs'))
+  const tab = tabs.find((item) => item.id === tabId)
   const fromTabId = tabId.startsWith(TAB_PREFIX) ? tabId.slice(TAB_PREFIX.length) : null
   const sessionId = [text(tab?.entityId), fromTabId].find(
     (candidate): candidate is string => candidate !== null && SESSION_ID.test(candidate)
@@ -100,7 +122,16 @@ export function pickSelected(part: PartReader): Selected {
     sessionId,
     title: text(tab?.customLabel) ?? text(tab?.label) ?? 'Untitled thread',
     agent: text(tab?.agentSessionAgent),
-    hostId: text(tab?.executionHostId) ?? host
+    hostId: text(tab?.executionHostId) ?? host,
+    workspacePath: localPath(workspace, text(tab?.executionHostId) ?? host),
+    startedAt: time(tab?.createdAt),
+    openedAt: Object.fromEntries(
+      tabs.flatMap((item) => {
+        const id = text(item.entityId)
+        const at = time(item.lastFocusedAt)
+        return item.contentType === 'agent-session' && id && at ? [[id, at]] : []
+      })
+    )
   }
 }
 
