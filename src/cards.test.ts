@@ -4,13 +4,16 @@ import { createCards } from './cards.ts'
 import { clipboardTools } from './clipboard.ts'
 import { draftFor } from './draft.ts'
 import { parseShortstat, readChanges } from './git.ts'
+import { findProgram, tidy } from './programs.ts'
 import { cliCommand, readHistory, readStateSince, stepsIn, summarize, type History } from './history.ts'
-import { createPlanStore } from './plans.ts'
+import { createPlanStore, mergePlans, samePlan } from './plans.ts'
+import type { Step } from './protocol.ts'
 import { localPath, pickSelected, userDataDir, type Selected } from './selected-thread.ts'
 
 const A = '11111111-2222-4333-8444-555555555555'
 const B = '66666666-7777-4888-9999-aaaaaaaaaaaa'
-const chat = (sessionId: string, title: string): Selected => ({
+type Chat = Extract<Selected, { kind: 'chat' }>
+const chat = (sessionId: string, title: string): Chat => ({
   kind: 'chat',
   sessionId,
   title,
@@ -21,10 +24,11 @@ const chat = (sessionId: string, title: string): Selected => ({
   openedAt: {},
   neighbours: []
 })
-const history = (over: Partial<History> = {}): History => ({
+/** A history; `steps` is shorthand for "the agent wrote this one checklist". */
+const history = ({ steps, ...over }: Partial<History> & { steps?: Step[] } = {}): History => ({
   limited: false,
   lastError: null,
-  steps: [],
+  plans: steps && steps.length > 0 ? [steps] : [],
   agent: 'claude',
   state: 'done',
   question: null,
@@ -230,7 +234,7 @@ test('boils a history down: last messages, open question, running tool', () => {
   assert.deepEqual(summary, {
     limited: false,
     lastError: null,
-    steps: [],
+    plans: [],
     agent: 'claude',
     state: 'working',
     question: 'Which one?',
@@ -263,13 +267,21 @@ test('asks the CLI for one thread only, and refuses anything that is not a sessi
   )
 })
 
-test('finds the CLI that ships with the Orca app before trying the PATH', () => {
-  const win = { execPath: 'C:\\Apps\\orca\\Orca.exe', platform: 'win32' }
-  assert.equal(cliCommand({ ORCA_CLI_COMMAND: 'X:\\orca.exe' }, win, () => true), 'X:\\orca.exe')
-  assert.match(cliCommand({}, win, (path) => /resources[\\/]bin[\\/]orca\.exe$/.test(path)), /resources[\\/]bin[\\/]orca\.exe$/)
+test('finds the CLI that ships with the Orca app, and never falls back to a bare name', () => {
+  const here = process.platform === 'win32' ? 'C:\\Apps\\orca\\Orca.exe' : '/opt/orca/orca'
+  const named = process.platform === 'win32' ? 'X:\\tools\\orca.exe' : '/x/tools/orca'
+  const win = { execPath: here, platform: 'win32' }
+  assert.equal(cliCommand({ ORCA_CLI_COMMAND: named }, win, () => true), named)
+  // A relative or missing ORCA_CLI_COMMAND is not trusted.
+  assert.match(cliCommand({ ORCA_CLI_COMMAND: 'orca.exe' }, win, () => true) ?? '', /bin[\\/]orca\.exe$/)
+  assert.match(cliCommand({}, win, (path) => /resources[\\/]bin[\\/]orca\.exe$/.test(path)) ?? '', /resources[\\/]bin[\\/]orca\.exe$/)
   const mac = { execPath: '/Applications/Orca.app/Contents/MacOS/Orca', resourcesPath: '/Applications/Orca.app/Contents/Resources', platform: 'darwin' }
-  assert.match(cliCommand({}, mac, () => true), /Resources[\\/]bin[\\/]orca$/)
-  assert.equal(cliCommand({}, win, () => false), 'orca')
+  assert.match(cliCommand({}, mac, () => true) ?? '', /Resources[\\/]bin[\\/]orca$/)
+  // A helper process a few folders below the app still finds the app's resources.
+  const helper = { execPath: '/Applications/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper', platform: 'darwin' }
+  const found = cliCommand({}, helper, (path) => /Orca\.app[\\/]Contents[\\/]Resources[\\/]bin[\\/]orca$/.test(path))
+  assert.match(found ?? '', /Orca\.app[\\/]Contents[\\/]Resources[\\/]bin[\\/]orca$/)
+  assert.equal(cliCommand({}, win, () => false), null)
 })
 
 test('reads a checklist: done, in progress, and the first open step as current', () => {
@@ -300,9 +312,10 @@ test('takes the newest checklist of the thread, and keeps a plan that scrolled o
     { kind: 'message', role: 'assistant', text: '- [x] new a\n- [ ] new b' },
     { kind: 'message', role: 'assistant', text: 'No list in this one.' }
   ]
-  assert.deepEqual(summarize(read(entries)).steps, [
-    { text: 'new a', status: 'done', depth: 0 },
-    { text: 'new b', status: 'current', depth: 0 }
+  // Every checklist in view is reported, oldest first; the newest is the current plan.
+  assert.deepEqual(summarize(read(entries)).plans.map((plan) => plan.map((step) => step.text)), [
+    ['old a', 'old b'],
+    ['new a', 'new b']
   ])
   const plan = [
     { text: 'a', status: 'done' as const, depth: 0 },
@@ -465,8 +478,9 @@ test('reads branch, changes against the main branch and uncommitted files from g
   assert.deepEqual(parseShortstat(' 1 file changed, 2 deletions(-)'), { files: 1, added: 0, removed: 2 })
   assert.deepEqual(parseShortstat(''), { files: 0, added: 0, removed: 0 })
   const answers: Record<string, string | null> = {
-    'rev-parse --abbrev-ref HEAD': 'feature\n',
-    'symbolic-ref --quiet --short refs/remotes/origin/HEAD': null,
+    'symbolic-ref --quiet --short HEAD': 'feature\n',
+    'symbolic-ref --quiet --short refs/remotes/origin/HEAD': 'origin/gone\n',
+    'rev-parse --verify --quiet origin/gone^{commit}': null,
     'rev-parse --verify --quiet origin/main^{commit}': null,
     'rev-parse --verify --quiet origin/master^{commit}': 'abc\n',
     'diff --shortstat --no-ext-diff --no-textconv --merge-base origin/master': ' 2 files changed, 5 insertions(+)\n',
@@ -482,6 +496,12 @@ test('reads branch, changes against the main branch and uncommitted files from g
     uncommitted: 2
   })
   assert.equal(await readChanges('/not-a-repo', async () => null), null)
+  // A repository without a commit still has a branch; a detached one shows its commit.
+  const unborn = async (_cwd: string, args: readonly string[]) =>
+    args.join(' ') === 'symbolic-ref --quiet --short HEAD' ? 'main\n' : args[0] === 'status' ? '?? a.txt\n' : null
+  assert.deepEqual(await readChanges('/new', unborn, new Map()), { branch: 'main', base: null, files: 0, added: 0, removed: 0, uncommitted: 1 })
+  const detached = async (_cwd: string, args: readonly string[]) => (args.join(' ') === 'rev-parse --short HEAD' ? 'abc1234\n' : null)
+  assert.equal((await readChanges('/detached', detached, new Map()))?.branch, 'abc1234')
 })
 
 /** A stand-in for the plugin's storage in Orca. */
@@ -535,13 +555,20 @@ test('a plan that scrolled out of view comes back after the plugin restarts', as
 
 test('the plan store keeps the 50 newest threads, ignores junk and survives a broken storage', async () => {
   let at = 0
-  const storage = fakeStorage({ plans: { junk: 'x', bad: { steps: [{ text: 1 }], at: 1 }, [B]: { steps: [{ text: 'kept', status: 'todo', depth: 0 }], at: 0 } } })
+  const one = (text: string): Step[] => [
+    { text, status: 'todo', depth: 0 },
+    { text: `${text} two`, status: 'todo', depth: 0 }
+  ]
+  const storage = fakeStorage({
+    plans: { junk: 'x', bad: { steps: [{ text: 1 }], at: 1 }, [B]: { steps: one('kept'), at: 0 } }
+  })
   const store = createPlanStore(storage, () => ++at)
-  assert.equal(await store.load('junk'), null)
-  assert.equal(await store.load('bad'), null)
-  assert.equal((await store.load(B))?.[0].text, 'kept')
+  assert.deepEqual(await store.update('junk', [], true), { steps: [], earlier: [] })
+  assert.deepEqual(await store.update('bad', [], true), { steps: [], earlier: [] })
+  // The layout 0.2 wrote, one plan per thread, is still read.
+  assert.equal((await store.update(B, [], true)).steps[0].text, 'kept')
   for (let i = 0; i < 51; i++) {
-    await store.save(`thread-${i}`, [{ text: `step ${i}`, status: 'todo', depth: 0 }])
+    await store.update(`thread-${i}`, [one(`step ${i}`)], false)
   }
   const kept = Object.keys(storage.data.plans as object)
   assert.equal(kept.length, 50)
@@ -549,9 +576,9 @@ test('the plan store keeps the 50 newest threads, ignores junk and survives a br
   assert.equal(kept.includes('thread-0'), false)
   assert.equal(kept.includes('thread-50'), true)
   const broken = createPlanStore({ get: async () => { throw new Error('denied') }, set: async () => { throw new Error('denied') } })
-  assert.equal(await broken.load(A), null)
-  await broken.save(A, [{ text: 'x', status: 'todo', depth: 0 }])
-  assert.equal((await broken.load(A))?.[0].text, 'x')
+  assert.deepEqual(await broken.update(A, [], true), { steps: [], earlier: [] })
+  assert.equal((await broken.update(A, [one('x')], false)).steps[0].text, 'x')
+  assert.equal((await broken.update(A, [], true)).steps[0].text, 'x')
 })
 
 test('pushes the card as each answer lands: the talk first, without waiting for git', async () => {
@@ -601,8 +628,9 @@ test('remembers the main branch of a folder, and looks again when it stops answe
   const run = async (_cwd: string, args: readonly string[]) => {
     const line = args.join(' ')
     asked.push(line)
-    if (line.startsWith('rev-parse --abbrev-ref')) return 'feature\n'
-    if (line.startsWith('symbolic-ref')) return 'origin/main\n'
+    if (line === 'symbolic-ref --quiet --short HEAD') return 'feature\n'
+    if (line.includes('refs/remotes/origin/HEAD')) return 'origin/main\n'
+    if (line.startsWith('rev-parse --verify')) return 'abc\n'
     if (line.startsWith('diff')) return diffWorks ? ' 1 file changed, 1 insertion(+)\n' : null
     if (line.startsWith('status')) return ''
     return null
@@ -610,11 +638,11 @@ test('remembers the main branch of a folder, and looks again when it stops answe
   const bases = new Map<string, string>()
   await readChanges('/repo', run, bases)
   await readChanges('/repo', run, bases)
-  assert.equal(asked.filter((line) => line.startsWith('symbolic-ref')).length, 1)
+  assert.equal(asked.filter((line) => line.includes('origin/HEAD')).length, 1)
   diffWorks = false
   assert.equal((await readChanges('/repo', run, bases))?.base, null)
   await readChanges('/repo', run, bases)
-  assert.equal(asked.filter((line) => line.startsWith('symbolic-ref')).length, 2)
+  assert.equal(asked.filter((line) => line.includes('origin/HEAD')).length, 2)
 })
 
 const C = 'cccccccc-1111-4222-8333-444444444444'
@@ -672,4 +700,231 @@ test('reads ahead at most four threads', async () => {
     await cards.idle()
   }
   assert.deepEqual([...reads], [A, ...ids.slice(0, 4)])
+})
+
+const plan = (...lines: string[]): Step[] =>
+  lines.map((line) => ({
+    text: line.replace(/^[x~] /, ''),
+    status: line.startsWith('x ') ? 'done' : line.startsWith('~ ') ? 'current' : 'todo',
+    depth: 0
+  }))
+
+test('tells an updated plan from a new one by the steps they share', () => {
+  assert.equal(samePlan(plan('x a', '~ b', 'c'), plan('x a', 'x b', '~ c')), true)
+  assert.equal(samePlan(plan('a', 'b', 'c', 'd'), plan('A.', 'b', 'e', 'f')), true)
+  assert.equal(samePlan(plan('a', 'b', 'c', 'd'), plan('a', 'x', 'y', 'z')), false)
+  assert.equal(samePlan(plan('a', 'b'), plan('c', 'd')), false)
+  // A plan that grew still is the same plan.
+  assert.equal(samePlan(plan('a', 'b'), plan('a', 'b', 'c', 'd', 'e')), true)
+})
+
+test('an update replaces the plan, a new plan moves the old one to earlier plans', () => {
+  let plans = mergePlans([], [plan('~ a', 'b')], 10)
+  assert.deepEqual(plans, [{ steps: plan('~ a', 'b'), at: 10 }])
+  plans = mergePlans(plans, [plan('x a', '~ b')], 20)
+  assert.deepEqual(plans, [{ steps: plan('x a', '~ b'), at: 20 }])
+  // Seeing the same checklist again changes nothing, not even its date.
+  assert.deepEqual(mergePlans(plans, [plan('x a', '~ b')], 30), plans)
+  plans = mergePlans(plans, [plan('~ c', 'd')], 40)
+  assert.deepEqual(plans.map((known) => known.steps[0].text), ['a', 'c'])
+  // Orca still returns both checklists: nothing is doubled, and the order holds.
+  plans = mergePlans(plans, [plan('x a', '~ b'), plan('x c', '~ d')], 50)
+  assert.deepEqual(plans.map((known) => [known.steps[0].text, known.at]), [['a', 20], ['c', 50]])
+  // The agent returns to the first plan: it is the current one again.
+  plans = mergePlans(plans, [plan('x a', 'x b')], 60)
+  assert.deepEqual(plans.map((known) => known.steps[0].text), ['c', 'a'])
+})
+
+test('keeps the current plan and the five before it', () => {
+  let plans = mergePlans([], [], 0)
+  for (let i = 0; i < 8; i++) {
+    plans = mergePlans(plans, [plan(`step ${i} a`, `step ${i} b`)], i)
+  }
+  assert.deepEqual(plans.map((known) => known.at), [2, 3, 4, 5, 6, 7])
+})
+
+test('the card shows earlier plans, newest first, and they survive a restart', async () => {
+  const storage = fakeStorage()
+  let found: Step[][] = [plan('x one a', 'x one b')]
+  let limited = false
+  let now = 100
+  const start = () =>
+    createCards({
+      selected: async () => chat(A, 'Plans'),
+      history: async () => history({ plans: found, limited }),
+      plans: createPlanStore(storage, () => now),
+      now: () => now
+    })
+  let cards = start()
+  await cards.get(true)
+  now = 200
+  found = [plan('x one a', 'x one b'), plan('~ two a', 'two b')]
+  let card = await cards.get(true)
+  assert.deepEqual(card.kind === 'thread' && card.steps, plan('~ two a', 'two b'))
+  assert.deepEqual(card.kind === 'thread' && card.earlier, [{ steps: plan('x one a', 'x one b'), at: 100 }])
+  // After a restart, with everything scrolled out of what Orca returns, both are still there.
+  cards = start()
+  found = []
+  limited = true
+  card = await cards.get(true)
+  assert.deepEqual(card.kind === 'thread' && card.steps, plan('~ two a', 'two b'))
+  assert.equal(card.kind === 'thread' && card.earlier.length, 1)
+})
+
+test('finds a program on the PATH by its full path, never in the working folder', () => {
+  const files = new Set(['C:\\Git\\cmd\\git.exe', 'C:\\tools\\git.bat', '/usr/bin/git'])
+  const exists = (path: string) => files.has(path)
+  const winEnv = { PATH: '.;relative\\bin;C:\\tools;"C:\\Git\\cmd"', PATHEXT: '.COM;.EXE;.BAT;.CMD' }
+  if (process.platform === 'win32') {
+    // `.` and relative folders are skipped, and a .bat is not run (it would need a shell).
+    assert.equal(findProgram('git', winEnv, 'win32', exists), 'C:\\Git\\cmd\\git.exe')
+    assert.equal(findProgram('git', { PATH: '.;C:\\tools' }, 'win32', exists), null)
+  } else {
+    assert.equal(findProgram('git', { PATH: '.:bin:/usr/bin' }, process.platform, exists), '/usr/bin/git')
+    assert.equal(findProgram('git', { PATH: '.:bin' }, process.platform, exists), null)
+  }
+  assert.equal(findProgram('git', {}, process.platform, exists), null)
+})
+
+test('error texts show the home folder as ~ and stay on one short line', () => {
+  assert.equal(
+    tidy(new Error("ENOENT: no such file, open 'C:\\Users\\someone\\AppData\\Roaming\\orca\\x.json'\n at more"), 'C:\\Users\\someone'),
+    "ENOENT: no such file, open '~\\AppData\\Roaming\\orca\\x.json'"
+  )
+  assert.equal(tidy('failed in c:/users/SOMEONE/work', 'C:\\Users\\someone'), 'failed in ~/work')
+  assert.equal(tidy('x'.repeat(500), '/home/u').length, 200)
+})
+
+test('a workspace on a network share or in WSL is not a local folder, and a dot is not a profile', () => {
+  assert.equal(localPath('id:://server/share/repo', 'local'), null)
+  assert.equal(localPath('id::\\\\server\\share\\repo', 'local'), null)
+  assert.equal(localPath('id::C:\\work\\repo', 'local'), 'C:\\work\\repo')
+})
+
+test('checklists: names keep their underscores, and fences follow Markdown rules', () => {
+  assert.equal(stepsIn('- [ ] Edit `__init__.py`\n- [ ] **Ship** it')[0].text, 'Edit __init__.py')
+  // A three-backtick block inside a four-backtick block does not end the outer block.
+  const nested = ['````markdown', '```', 'code', '```', '- [ ] shown a', '- [ ] shown b', '````', 'No plan here.'].join('\n')
+  assert.deepEqual(stepsIn(nested), [])
+  // Inline code that starts a line with three backticks is not a fence.
+  const inline = ['```npm test``` runs them', '- [x] one', '- [ ] two'].join('\n')
+  assert.deepEqual(stepsIn(inline).map((step) => step.status), ['done', 'current'])
+  // A tilde fence is not closed by backticks.
+  assert.deepEqual(stepsIn(['~~~', '```', '- [ ] a', '- [ ] b', '~~~'].join('\n')), [])
+})
+
+test('checklists: a dropped step is closed, and a stale side track is not the current step', () => {
+  assert.deepEqual(stepsIn('- [-] dropped\n- [ ] next').map((step) => step.status), ['done', 'current'])
+  const stale = stepsIn('- [x] one\n  - [ ] left open under a finished step\n- [ ] two\n  - [ ] detour')
+  assert.deepEqual(stale.map((step) => step.status), ['done', 'todo', 'current', 'current'])
+})
+
+test('a very long checklist shows the stretch around the step in progress', () => {
+  const lines = Array.from({ length: 50 }, (_, i) => `- [${i < 35 ? 'x' : ' '}] step ${i}`)
+  const steps = stepsIn(lines.join('\n'))
+  assert.equal(steps.length, 30)
+  assert.equal(steps.find((step) => step.status === 'current')?.text, 'step 35')
+  assert.equal(steps[0].text, 'step 20')
+})
+
+test('"last opened" is right after a detour to a tab that is not a chat', async () => {
+  let selected: Selected = { ...chat(A, 'First'), openedAt: { [A]: 9000, [B]: 4000 } }
+  const cards = createCards({ selected: async () => selected, history: async () => history(), now: () => 10_000 })
+  await cards.get()
+  selected = { ...chat(B, 'Second'), openedAt: { [A]: 9000, [B]: 9500 } }
+  await cards.get()
+  selected = { kind: 'other', detail: 'The selected tab is not a chat thread.' }
+  await cards.get()
+  selected = { ...chat(B, 'Second'), openedAt: { [A]: 9000, [B]: 9900 } }
+  const card = await cards.get()
+  assert.equal(card.kind === 'thread' && card.lastOpened, 9500)
+  await cards.idle()
+})
+
+test('a slow git holds nothing up, and one folder is asked by one caller at a time', async () => {
+  let now = 1_000
+  let reads = 0
+  let gits = 0
+  let release = () => {}
+  const slow = new Promise<void>((resolve) => (release = resolve))
+  let selected: Selected = { ...chat(A, 'Busy'), workspacePath: '/repo' }
+  const cards = createCards({
+    selected: async () => selected,
+    history: async () => (reads++, history({ state: 'working' })),
+    changes: async () => (gits++, await slow, { branch: 'b', base: 'main', files: 0, added: 0, removed: 0, uncommitted: 0 }),
+    now: () => now
+  })
+  // The forced read answers although git has not.
+  let card = await cards.get(true)
+  assert.equal(card.kind === 'thread' && card.loading, false)
+  assert.equal(card.kind === 'thread' && card.changes, null)
+  for (let i = 0; i < 3; i++) {
+    now += 4_000
+    await cards.get(true)
+  }
+  assert.equal(reads, 4)
+  // Another thread of the same folder does not start a second git.
+  selected = { ...chat(B, 'Other'), workspacePath: '/repo' }
+  now += 20_000
+  await cards.get(true)
+  assert.equal(gits, 1)
+  release()
+  await cards.idle()
+  card = await cards.get()
+  assert.equal(card.kind === 'thread' && card.changes?.branch, 'b')
+})
+
+test('one failed look at Orca state keeps the card; a lasting failure is said', async () => {
+  let now = 1_000
+  let selected: Selected = chat(A, 'Steady')
+  const cards = createCards({ selected: async () => selected, history: async () => history(), now: () => now })
+  await cards.get(true)
+  selected = { kind: 'unreadable', detail: 'database is locked' }
+  now += 400
+  let card = await cards.get()
+  assert.equal(card.kind === 'thread' && card.title, 'Steady')
+  now += 3_000
+  card = await cards.get()
+  assert.deepEqual(card, { kind: 'none', reason: 'unreadable', detail: 'database is locked' })
+})
+
+test('a failed state lookup keeps the time that was known', async () => {
+  let fail = false
+  let now = 1_000
+  const cards = createCards({
+    selected: async () => chat(A, 'Done'),
+    history: async () => history(),
+    stateSince: async () => (fail ? null : 700),
+    now: () => now
+  })
+  await cards.get(true)
+  fail = true
+  now += 30_000
+  const card = await cards.get(true)
+  assert.equal(card.kind === 'thread' && card.stateSince, 700)
+})
+
+test('a storage that cannot be read is never written over', async () => {
+  let readable = false
+  const held: Record<string, unknown> = { plans: { [B]: { steps: plan('kept a', 'kept b'), at: 1 } } }
+  let writes = 0
+  const store = createPlanStore({
+    get: async (key) => {
+      if (!readable) throw new Error('busy')
+      return held[key]
+    },
+    set: async (key, value) => {
+      writes++
+      held[key] = JSON.parse(JSON.stringify(value))
+    }
+  })
+  // While storage cannot be read the plan lives in memory and nothing is written.
+  assert.deepEqual((await store.update(A, [plan('~ a', 'b')], false)).steps, plan('~ a', 'b'))
+  assert.equal(writes, 0)
+  // Once it can be read, what it held is still there and the plan from memory joins it.
+  readable = true
+  assert.deepEqual((await store.update(B, [], true)).steps, plan('kept a', 'kept b'))
+  assert.deepEqual((await store.update(A, [plan('x a', '~ b')], false)).steps, plan('x a', '~ b'))
+  assert.equal(writes, 1)
+  assert.deepEqual(Object.keys(held.plans as object).sort(), [A, B].sort())
 })

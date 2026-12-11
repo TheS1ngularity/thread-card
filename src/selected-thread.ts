@@ -3,9 +3,10 @@
 // Orca has no plugin API for this yet, so it is read from the state file Orca keeps for its own
 // use (`profile-state.db`). The file is opened read-only, read, and closed again each time.
 // Its layout is Orca's private business and may change: every step here fails soft and says why.
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { tidy } from './programs.ts'
 
 export type Selected =
   | {
@@ -92,7 +93,8 @@ function time(value: unknown): number | null {
 export function localPath(workspace: string, host: string | null): string | null {
   const path = workspace.includes('::') ? workspace.slice(workspace.indexOf('::') + 2) : ''
   const local = host === null || host === 'local'
-  const plain = /^(?:[A-Za-z]:[\\/]|\/)/.test(path) && !/^[\\/]{2}wsl/i.test(path)
+  // A drive path or a rooted path; nothing on a network share or inside WSL (two leading slashes).
+  const plain = /^(?:[A-Za-z]:[\\/]|\/)/.test(path) && !/^[\\/]{2}/.test(path)
   return local && plain ? path : null
 }
 
@@ -165,13 +167,32 @@ export function pickSelected(part: PartReader): Selected {
 function profileStatePath(dataDir: string): string {
   const index: unknown = JSON.parse(readFileSync(join(dataDir, 'orca-profile-index.json'), 'utf8'))
   const profile = isRecord(index) ? text(index.activeProfileId) : null
-  if (!profile || !/^[\w.-]+$/.test(profile)) {
+  if (!profile || !/^[\w.-]+$/.test(profile) || /^\.+$/.test(profile)) {
     throw new Error('Orca names no active profile.')
   }
   return join(dataDir, 'profiles', profile, 'profile-state.db')
 }
 
-/** Reads Orca's state file and picks the selected chat. Never throws. */
+/** Size and write time of a file, as one comparable value; empty when it is not there. */
+function stamp(path: string): string {
+  try {
+    const { size, mtimeMs } = statSync(path)
+    return `${size}:${mtimeMs}`
+  } catch {
+    return ''
+  }
+}
+
+/** The last answer, with what the state files looked like when it was read. */
+let lastRead: { dataDir: string; stamps: string; at: number; selected: Selected } | null = null
+/** Even when the files look unchanged, the state is read again after this long. */
+const REREAD_MS = 1_000
+
+/**
+ * Reads Orca's state file and picks the selected chat. Never throws. It is asked several times
+ * a second, so the file is only opened when it (or its write-ahead log) has changed, or once a
+ * second; in between, the last answer is given again.
+ */
 export async function readSelected(dataDir: string = userDataDir()): Promise<Selected> {
   let sqlite: typeof import('node:sqlite')
   try {
@@ -180,21 +201,29 @@ export async function readSelected(dataDir: string = userDataDir()): Promise<Sel
     return { kind: 'unreadable', detail: 'This Orca runs plugins on a Node.js without SQLite.' }
   }
   try {
-    const database = new sqlite.DatabaseSync(profileStatePath(dataDir), { readOnly: true })
+    const path = profileStatePath(dataDir)
+    const stamps = `${stamp(path)}|${stamp(`${path}-wal`)}`
+    const now = Date.now()
+    if (lastRead && lastRead.dataDir === dataDir && lastRead.stamps === stamps && now - lastRead.at < REREAD_MS) {
+      return lastRead.selected
+    }
+    // `timeout`: wait briefly instead of failing when Orca holds the file for a moment.
+    const database = new sqlite.DatabaseSync(path, { readOnly: true, timeout: 250 })
     try {
       const query = database.prepare(
         'SELECT payload FROM profile_state_document_parts WHERE domain = ? AND part_key = ?'
       )
-      return pickSelected((domain, key) => {
+      const selected = pickSelected((domain, key) => {
         const row = query.get(domain, JSON.stringify(key))
         const payload = isRecord(row) ? row.payload : undefined
         return typeof payload === 'string' ? (JSON.parse(payload) as unknown) : undefined
       })
+      lastRead = { dataDir, stamps, at: now, selected }
+      return selected
     } finally {
       database.close()
     }
   } catch (error) {
-    const why = error instanceof Error ? error.message : String(error)
-    return { kind: 'unreadable', detail: `Orca's state could not be read: ${why}` }
+    return { kind: 'unreadable', detail: `Orca's state could not be read: ${tidy(error)}` }
   }
 }

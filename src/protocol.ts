@@ -6,6 +6,13 @@
  */
 export type Step = { text: string; status: 'done' | 'current' | 'todo'; depth: number }
 
+/** A plan the thread worked through before its current one. */
+export type EarlierPlan = {
+  steps: Step[]
+  /** When the plugin last saw this plan change (ms since the epoch). */
+  at: number
+}
+
 /** What the workspace's git checkout has changed. */
 export type Changes = {
   branch: string
@@ -44,6 +51,8 @@ export type ThreadCard = {
   question: string | null
   /** The newest checklist the agent wrote in a reply; empty when it wrote none. */
   steps: Step[]
+  /** The plans before that one, newest first. */
+  earlier: EarlierPlan[]
   /** The newest message the person sent. */
   lastUser: string | null
   /** Up to three messages the person sent before that, newest first. */

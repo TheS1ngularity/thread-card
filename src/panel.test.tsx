@@ -113,6 +113,22 @@ test('takes a card the worker pushes, unless it is for another thread', async ()
   await view.unmount()
 })
 
+test('keeps earlier plans in a folded row, with their counts', async () => {
+  let view = await shown(samples.earlierPlans)
+  assert.ok(drawn(view).includes('Earlier plans'))
+  assert.ok(drawn(view).includes('2 plans'))
+  // Folded: the steps of an earlier plan are not drawn until the row is opened.
+  // (The list items drawn are the current plan's steps plus the one branch row.)
+  assert.equal(view.findAll({ type: 'ListItem' }).length, samples.earlierPlans.steps.length + 1)
+  assert.equal(panel.doneCount(samples.earlierPlans.earlier[0].steps), '2 of 3 done')
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  await view.unmount()
+  view = await shown(samples.done)
+  assert.equal(drawn(view).includes('Earlier plans'), false)
+  await view.unmount()
+})
+
 test('puts an open question first and says it needs you', async () => {
   const view = await shown(samples.question)
   assert.ok(drawn(view).includes('Needs you'))
@@ -172,5 +188,22 @@ test('pressing the step in progress drafts a message too, and so does pressing a
   assert.equal(view.findAll({ type: 'ListItem' })[2].props.current, true)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
+  await view.unmount()
+})
+
+test('a draft made in one thread is not shown in another', async () => {
+  let card: CardState = samples.done
+  const host = mockHost({
+    requests: { 'card.get': () => card, 'draft.copy': () => ({ copied: true }) }
+  })
+  const view = await mount(panel, { host })
+  await view.press(view.findAll({ type: 'ListItem' })[3])
+  assert.ok(drawn(view).includes('Message copied'))
+  card = { ...samples.done, sessionId: '99999999-2222-4333-8444-555555555555', title: 'Another thread' }
+  await view.post('card.changed', samples.done)
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  await view.settled()
+  assert.ok(drawn(view).includes('Another thread'))
+  assert.equal(drawn(view).includes('Message copied'), false)
   await view.unmount()
 })

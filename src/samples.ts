@@ -20,6 +20,7 @@ const base: ThreadCard = {
     { text: 'Test an empty report', status: 'current', depth: 0 },
     { text: 'Update the user guide', status: 'todo', depth: 0 }
   ],
+  earlier: [],
   lastUser: 'Looks good. Can you also add a test for an empty report, and keep the column order the same as on screen?',
   earlierUser: [
     'Use the existing download button style, do not add a new one.',
@@ -66,6 +67,26 @@ export const samples = {
   },
   problem: { ...base, problem: 'The Orca CLI printed nothing.' },
   noSteps: { ...base, steps: [] },
+  earlierPlans: {
+    ...base,
+    earlier: [
+      {
+        at: 1_750_000_000_000 - 5 * 3_600_000,
+        steps: [
+          { text: 'Find where the reports table gets its columns', status: 'done', depth: 0 },
+          { text: 'Decide between CSV and spreadsheet export', status: 'done', depth: 0 },
+          { text: 'Ask which date format the export should use', status: 'todo', depth: 0 }
+        ]
+      },
+      {
+        at: 1_750_000_000_000 - 23 * 3_600_000,
+        steps: [
+          { text: 'Reproduce the slow reports page', status: 'done', depth: 0 },
+          { text: 'Add an index for the date filter', status: 'done', depth: 0 }
+        ]
+      }
+    ]
+  },
   sideTrack: {
     ...base,
     state: 'working',

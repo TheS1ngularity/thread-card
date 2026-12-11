@@ -23,7 +23,7 @@ import {
   type PanelContext
 } from 'orca'
 import { draftFor } from './draft.ts'
-import type { CardState, Changes, Step, ThreadCard } from './protocol.ts'
+import type { CardState, Changes, EarlierPlan, Step, ThreadCard } from './protocol.ts'
 
 /** What the worker last answered; null until it does. */
 const card = atom<CardState | null>(null)
@@ -31,7 +31,7 @@ const card = atom<CardState | null>(null)
 const failure = atom<string | null>(null)
 
 /** The message drafted by the last press on a step, until it is dismissed. */
-const draft = atom<{ text: string; copied: boolean } | null>(null)
+const draft = atom<{ sessionId: string; text: string; copied: boolean } | null>(null)
 
 /** How often the panel asks which thread is selected, while it is in view. The answer comes
  *  from the worker's memory, so asking often is cheap; fresh reads are pushed by the worker. */
@@ -41,10 +41,13 @@ const SNIPPET_CHARS = 110
 let asking = false
 
 async function ask(force: boolean, signal?: AbortSignal): Promise<void> {
+  // The regular asks never pile up. A press on refresh goes out beside them and holds none up.
   if (asking && !force) {
     return
   }
-  asking = true
+  if (!force) {
+    asking = true
+  }
   try {
     set(card, await plugin.request('card.get', { force }, { signal }))
     set(failure, null)
@@ -53,7 +56,9 @@ async function ask(force: boolean, signal?: AbortSignal): Promise<void> {
       set(failure, error instanceof Error ? error.message : String(error))
     }
   } finally {
-    asking = false
+    if (!force) {
+      asking = false
+    }
   }
 }
 
@@ -105,7 +110,7 @@ export function stepTitle(step: Step): string {
 }
 
 /** Drafts the next message about one step and puts it on the clipboard; nothing is sent. */
-async function draftStep(steps: readonly Step[], index: number): Promise<void> {
+async function draftStep(sessionId: string, steps: readonly Step[], index: number): Promise<void> {
   const text = draftFor(steps, index)
   if (text === null) {
     return
@@ -116,12 +121,13 @@ async function draftStep(steps: readonly Step[], index: number): Promise<void> {
   } catch {
     copied = false
   }
-  set(draft, { text, copied })
+  set(draft, { sessionId, text, copied })
 }
 
-function draftNote() {
+/** The message drafted in this thread; a draft made in another thread is not shown here. */
+function draftNote(sessionId: string) {
   const drafted = read(draft)
-  if (drafted === null) {
+  if (drafted === null || drafted.sessionId !== sessionId) {
     return null
   }
   return (
@@ -141,28 +147,60 @@ function draftNote() {
   )
 }
 
-function progressRow(steps: readonly Step[]) {
+/** "2 of 4 done", counting the steps of the plan and not its side tracks. */
+export function doneCount(steps: readonly Step[]): string {
   const plan = steps.filter((step) => step.depth === 0)
-  const done = plan.filter((step) => step.status === 'done').length
+  return `${plan.filter((step) => step.status === 'done').length} of ${plan.length} done`
+}
+
+/** The steps as a list; each one is a button of its own, so every press drafts a message. */
+function stepList(sessionId: string, steps: readonly Step[], label: string, highlight: number) {
+  return (
+    <List label={label}>
+      {steps.map((step, index) => (
+        <ListItem
+          title={stepTitle(step)}
+          current={index === highlight}
+          onPress={() => draftStep(sessionId, steps, index)}
+        />
+      ))}
+    </List>
+  )
+}
+
+function progressRow(sessionId: string, steps: readonly Step[]) {
   // The innermost step in progress is where the work is; highlight it.
   const current = steps.map((step) => step.status).lastIndexOf('current')
   return (
-    <Collapsible title="Progress" description={`${done} of ${plan.length} done`} defaultOpen>
+    <Collapsible title="Progress" description={doneCount(steps)} defaultOpen>
       <Stack gap="xs">
-        <List label="Steps of the plan">
-          {steps.map((step, index) => (
-            // Each step is a button of its own, so every press drafts, the current step included.
-            <ListItem
-              title={stepTitle(step)}
-              current={index === current}
-              onPress={() => draftStep(steps, index)}
-            />
-          ))}
-        </List>
+        {stepList(sessionId, steps, 'Steps of the plan', current)}
         <Text muted size="xs">
           Press a step to draft your next message about it.
         </Text>
-        {draftNote()}
+        {draftNote(sessionId)}
+      </Stack>
+    </Collapsible>
+  )
+}
+
+/** The plans the thread worked through before the current one, newest first, folded away. */
+function earlierRow(sessionId: string, earlier: readonly EarlierPlan[]) {
+  return (
+    <Collapsible
+      title="Earlier plans"
+      description={earlier.length === 1 ? '1 plan' : `${earlier.length} plans`}
+    >
+      <Stack gap="sm">
+        {earlier.map((plan) => (
+          <Stack gap="xs">
+            <Text muted size="xs">
+              {`${doneCount(plan.steps)} · last changed `}
+              <RelativeTime at={plan.at} format="short" muted />
+            </Text>
+            {stepList(sessionId, plan.steps, 'Steps of an earlier plan', -1)}
+          </Stack>
+        ))}
       </Stack>
     </Collapsible>
   )
@@ -288,7 +326,8 @@ function threadCard(thread: ThreadCard) {
         </Row>
       ) : null}
       {thread.loading ? <Skeleton lines={3} label="Reading the thread" /> : null}
-      {thread.steps.length > 0 ? progressRow(thread.steps) : null}
+      {thread.steps.length > 0 ? progressRow(thread.sessionId, thread.steps) : null}
+      {thread.earlier.length > 0 ? earlierRow(thread.sessionId, thread.earlier) : null}
       {thread.changes ? changesRow(thread.changes) : null}
       {thread.lastUser ? (
         <Collapsible title="You last asked" description={snippet(thread.lastUser)}>
@@ -338,5 +377,14 @@ export default function Panel() {
       <EmptyState title="No chat thread selected" description={state.detail} icon="agent" />
     )
   }
-  return threadCard(state)
+  return problem ? (
+    <Stack gap="sm">
+      <Callout tone="warning" title="Thread Card is not answering" icon="warning">
+        <Text size="sm">{`This card may be out of date. ${problem}`}</Text>
+      </Callout>
+      {threadCard(state)}
+    </Stack>
+  ) : (
+    threadCard(state)
+  )
 }

@@ -11,6 +11,7 @@ export default defineCheck({
   loading: { requests: { 'card.get': samples.loading } },
   problem: { requests: { 'card.get': samples.problem } },
   noSteps: { requests: { 'card.get': samples.noSteps } },
+  earlierPlans: { requests: { 'card.get': samples.earlierPlans } },
   sideTrack: { requests: { 'card.get': samples.sideTrack } },
   allDone: { requests: { 'card.get': samples.allDone } },
   notAChat: { requests: { 'card.get': samples.notAChat } },

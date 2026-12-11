@@ -1,24 +1,45 @@
-// Reads what a workspace's git checkout has changed, with local git only: no network, and
-// nothing in the checkout is touched (no index refresh, no hooks, no repo-configured programs).
+// Reads what a workspace's git checkout has changed, with the git installed on this machine.
+//
+// Git is run by its full path, never fetches, and takes no locks. It still is git: in a
+// workspace whose repository config names filter programs, git runs them, exactly as it does
+// when Orca or an agent runs `git status` there.
 import { execFile } from 'node:child_process'
+import { program } from './programs.ts'
 import type { Changes } from './protocol.ts'
 
 /** Runs git with these arguments in a folder; resolves with its output, or null when it fails. */
 export type GitRunner = (cwd: string, args: readonly string[]) => Promise<string | null>
 
-/**
- * Options that keep git from writing or from running programs a repository's config names:
- * no optional locks (so a running agent's git is never blocked), no filesystem monitor.
- */
+/** No optional locks (a running agent's git is never blocked) and no filesystem monitor. */
 const SAFE = ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false']
 const BASES = ['origin/main', 'origin/master', 'main', 'master']
 
 export const runGit: GitRunner = (cwd, args) =>
   new Promise((resolve) => {
+    const git = program('git')
+    if (git === null) {
+      resolve(null)
+      return
+    }
     execFile(
-      'git',
+      git,
       [...SAFE, ...args],
-      { cwd, timeout: 8_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
+      {
+        cwd,
+        timeout: 8_000,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          // Never ask for a password, never fetch what a partial clone lacks, and answer in
+          // English so the numbers can be read.
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_NO_LAZY_FETCH: '1',
+          GIT_OPTIONAL_LOCKS: '0',
+          LC_ALL: 'C',
+          LANGUAGE: 'C'
+        }
+      },
       (error, stdout) => resolve(error ? null : stdout)
     )
   })
@@ -42,18 +63,24 @@ export async function readChanges(
   run: GitRunner = runGit,
   bases: Map<string, string> = knownBases
 ): Promise<Changes | null> {
-  const head = (await run(path, ['rev-parse', '--abbrev-ref', 'HEAD']))?.trim()
-  if (!head) {
+  // `symbolic-ref` also names the branch of a repository that has no commit yet.
+  const branch =
+    (await run(path, ['symbolic-ref', '--quiet', '--short', 'HEAD']))?.trim() ||
+    (await run(path, ['rev-parse', '--short', 'HEAD']))?.trim()
+  if (!branch) {
     return null
   }
-  const branch = head === 'HEAD' ? ((await run(path, ['rev-parse', '--short', 'HEAD']))?.trim() ?? 'detached') : head
-  let base =
-    bases.get(path) ??
-    ((await run(path, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']))?.trim() || null)
-  for (const candidate of base ? [] : BASES) {
-    if ((await run(path, ['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`])) !== null) {
-      base = candidate
-      break
+  const exists = async (ref: string): Promise<boolean> =>
+    (await run(path, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])) !== null
+  let base = bases.get(path) ?? null
+  if (base === null) {
+    // What the remote calls its main branch, when that branch is still here; else the usual names.
+    const named = (await run(path, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']))?.trim()
+    for (const candidate of [...(named ? [named] : []), ...BASES]) {
+      if (await exists(candidate)) {
+        base = candidate
+        break
+      }
     }
   }
   const [diff, status] = await Promise.all([

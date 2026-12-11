@@ -1,7 +1,8 @@
 // Puts text on the system clipboard with the tool each system ships. Orca has no clipboard call
 // for plugins, and no way to put a draft into a chat's message box.
 import { spawn } from 'node:child_process'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
+import { program } from './programs.ts'
 
 type Tool = { file: string; args: string[]; encode: (text: string) => Buffer }
 
@@ -31,7 +32,13 @@ export function clipboardTools(
 
 function feed(tool: Tool, text: string): Promise<boolean> {
   return new Promise((resolve) => {
-    const child = spawn(tool.file, tool.args, { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+    // Always run by full path: a bare name could be answered by a file in the working folder.
+    const file = isAbsolute(tool.file) ? tool.file : program(tool.file)
+    if (file === null) {
+      resolve(false)
+      return
+    }
+    const child = spawn(file, tool.args, { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
     const timer = setTimeout(() => child.kill(), 5_000)
     const finish = (ok: boolean): void => {
       clearTimeout(timer)

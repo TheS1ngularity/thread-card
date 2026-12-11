@@ -2,11 +2,17 @@
   "manifestVersion": 2,
   "id": "thread-card",
   "name": "Thread Card",
-  "version": "0.2.1",
-  "description": "A compact sidebar card for the chat thread you have selected: its state, what you last asked, what the agent last said, and any question waiting on you.",
+  "version": "0.3.0",
+  "description": "A compact sidebar card for the chat thread you have selected: its state, its plan and earlier plans, what you last asked, what the agent last said, and any question waiting on you.",
+  "author": {
+    "name": "Cenz0",
+    "url": "https://github.com/TheS1ngularity"
+  },
+  "repository": "https://github.com/TheS1ngularity/thread-card",
+  "homepage": "https://github.com/TheS1ngularity/thread-card#readme",
   "license": "MIT",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.302"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,

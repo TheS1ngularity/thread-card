@@ -2,7 +2,8 @@
 // down to what the card shows. Reading never starts or changes the agent.
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
+import { tidy } from './programs.ts'
 import type { Step } from './protocol.ts'
 
 export type History = {
@@ -10,7 +11,8 @@ export type History = {
   limited: boolean
   /** The newest error of the latest turn, when it had one. */
   lastError: string | null
-  steps: Step[]
+  /** Every checklist the agent wrote in what Orca returned, oldest first. */
+  plans: Step[][]
   agent: string | null
   state: string | null
   question: string | null
@@ -34,11 +36,12 @@ const EARLIER_COUNT = 3
 const STEP_CHARS = 160
 const ERROR_CHARS = 600
 const STEP_COUNT = 30
-/** A Markdown task-list line: `- [ ] todo`, `- [x] done`, `1. [~] in progress`. */
+/** A Markdown task-list line: `- [ ] todo`, `- [x] done`, `1. [~] in progress`, `- [-] dropped`. */
 const TASK = /^(\s*)(?:[-*+]|\d+[.)])\s+\[([ xX~>/-])\]\s+(\S.*)$/
 /** Side tracks deeper than this are shown at this depth. */
 const MAX_DEPTH = 3
-const FENCE = /^\s*(```|~~~)/
+/** A line that opens or closes a code fence: three or more backticks or tildes. */
+const FENCE = /^\s*(`{3,}|~{3,})(.*)$/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -53,23 +56,45 @@ export function clip(value: string, limit: number): string {
   return value.length <= limit ? value : `${value.slice(0, limit - 1).trimEnd()}…`
 }
 
+/** Tracks whether the lines of a message are inside a code fence, by Markdown's rules. */
+function fenceTracker(): (line: string) => boolean {
+  let open: { mark: string; length: number } | null = null
+  return (line) => {
+    const fence = FENCE.exec(line)
+    if (!fence) {
+      return open !== null
+    }
+    const [mark, length, rest] = [fence[1][0], fence[1].length, fence[2]]
+    if (open === null) {
+      // A backtick fence cannot have backticks after it: that is inline code on one line.
+      if (mark !== '`' || !rest.includes('`')) {
+        open = { mark, length }
+        return true
+      }
+      return false
+    }
+    // Only the same mark, at least as long and alone on its line, closes the fence.
+    if (mark === open.mark && length >= open.length && rest.trim() === '') {
+      open = null
+    }
+    return true
+  }
+}
+
 /**
  * The checklist in one message, or none. An indented box is a side track of the step above it.
  * Lines inside code fences do not count, so a reply that only shows what a checklist looks like
- * is not taken for a plan. Without a step marked as in progress (`[~]`, `[>]`, `[/]` or `[-]`),
- * the first open step is the current one, and so is the first open side track under it.
+ * is not taken for a plan. `[x]` is done, and so is `[-]` (dropped). Without a step marked as in
+ * progress (`[~]`, `[>]` or `[/]`), the first open step is the current one, and so is the first
+ * open side track under it; an open side track under a finished step is left as it is.
  */
 export function stepsIn(message: string): Step[] {
   const steps: Step[] = []
   /** The indents of the step being read and of the steps it hangs under, outermost first. */
   const indents: number[] = []
-  let fenced = false
+  const fenced = fenceTracker()
   for (const line of message.split(/\r?\n/)) {
-    if (FENCE.test(line)) {
-      fenced = !fenced
-      continue
-    }
-    const task = fenced ? null : TASK.exec(line)
+    const task = fenced(line) ? null : TASK.exec(line)
     if (!task) {
       continue
     }
@@ -80,8 +105,9 @@ export function stepsIn(message: string): Step[] {
     indents.push(indent)
     const mark = task[2].toLowerCase()
     steps.push({
-      text: clip(task[3].replace(/\*\*|__|`/g, '').trim(), STEP_CHARS),
-      status: mark === 'x' ? 'done' : mark === ' ' ? 'todo' : 'current',
+      // Bold marks and code ticks go; underscores stay, they are part of names like __init__.py.
+      text: clip(task[3].replace(/\*\*|`/g, '').trim(), STEP_CHARS),
+      status: mark === 'x' || mark === '-' ? 'done' : mark === ' ' ? 'todo' : 'current',
       depth: Math.min(indents.length - 1, MAX_DEPTH)
     })
   }
@@ -94,8 +120,13 @@ export function stepsIn(message: string): Step[] {
     let depth = -1
     for (;;) {
       let found = -1
+      /** The depth of a finished step whose side tracks are being passed over, or none. */
+      let under = Infinity
       for (let i = from; i < steps.length && steps[i].depth > depth; i++) {
-        if (steps[i].status === 'todo') {
+        if (steps[i].depth <= under) {
+          under = steps[i].status === 'done' ? steps[i].depth : Infinity
+        }
+        if (steps[i].status === 'todo' && steps[i].depth <= under) {
           found = i
           break
         }
@@ -108,7 +139,13 @@ export function stepsIn(message: string): Step[] {
       from = found + 1
     }
   }
-  return steps.slice(0, STEP_COUNT)
+  if (steps.length <= STEP_COUNT) {
+    return steps
+  }
+  // A very long plan: show the stretch around the step in progress, not just its beginning.
+  const current = steps.findIndex((step) => step.status === 'current')
+  const start = Math.max(0, Math.min(current - 5, steps.length - STEP_COUNT))
+  return steps.slice(start, start + STEP_COUNT)
 }
 
 /** Boils the JSON that `orca agent read --json` prints down to a `History`. */
@@ -130,18 +167,14 @@ export function summarize(output: unknown): History {
   const pending = [...entries]
     .reverse()
     .find((entry) => entry.kind === 'question' && entry.pending === true)
-  const steps =
-    [...assistant]
-      .reverse()
-      .map(stepsIn)
-      .find((found) => found.length > 0) ?? []
+  const plans = assistant.map(stepsIn).filter((found) => found.length > 0)
   // An error counts while nothing was asked after it: an older one belongs to a turn that is over.
   const lastUserAt = entries.map((entry) => entry.kind === 'message' && entry.role === 'user').lastIndexOf(true)
   const failed = entries.slice(lastUserAt + 1).reverse().find((entry) => entry.kind === 'error')
   return {
     limited: result.limited === true,
     lastError: failed ? clip(text(failed.text) ?? 'The agent reported an error.', ERROR_CHARS) : null,
-    steps,
+    plans,
     agent: text(result.agent),
     state,
     question: pending ? clip(text(pending.text) ?? 'The agent asked a question.', MESSAGE_CHARS) : null,
@@ -157,31 +190,31 @@ type Env = Record<string, string | undefined>
 
 /**
  * The Orca CLI on this machine: the one Orca names in its environment, else the one that ships
- * inside the Orca app that runs this worker, else `orca` on the PATH. The plain name comes last
- * because, next to the app's own executable, Windows resolves `orca` to the app itself.
+ * inside the Orca app that runs this worker. Null when neither is there. The plain name `orca`
+ * is never tried: next to the app's own executable Windows resolves it to the app itself, and
+ * on Linux it is often another program altogether.
  */
 export function cliCommand(
   env: Env = process.env,
   runtime: { execPath: string; resourcesPath?: string; platform: string } = process as never,
   exists: (path: string) => boolean = existsSync
-): string {
-  if (env.ORCA_CLI_COMMAND) {
+): string | null {
+  if (env.ORCA_CLI_COMMAND && isAbsolute(env.ORCA_CLI_COMMAND) && exists(env.ORCA_CLI_COMMAND)) {
     return env.ORCA_CLI_COMMAND
   }
   const name = runtime.platform === 'win32' ? 'orca.exe' : 'orca'
-  const app = dirname(runtime.execPath)
-  const shipped = [
-    runtime.resourcesPath ? join(runtime.resourcesPath, 'bin', name) : null,
-    join(app, 'resources', 'bin', name),
-    join(app, '..', 'Resources', 'bin', name)
-  ].find((candidate): candidate is string => candidate !== null && exists(candidate))
-  return shipped ?? 'orca'
-}
-
-/** The first line of an error, short enough for the card. */
-function reason(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error)
-  return clip(message.split(/\r?\n/)[0].trim() || 'The Orca CLI could not be run.', 200)
+  const candidates = runtime.resourcesPath ? [join(runtime.resourcesPath, 'bin', name)] : []
+  // The app's resources sit beside its executable, or a few folders up from a helper process.
+  let folder = dirname(runtime.execPath)
+  for (let up = 0; up < 6; up++) {
+    candidates.push(join(folder, 'resources', 'bin', name), join(folder, 'Resources', 'bin', name))
+    const parent = dirname(folder)
+    if (parent === folder) {
+      break
+    }
+    folder = parent
+  }
+  return candidates.find((candidate) => exists(candidate)) ?? null
 }
 
 /** Runs the Orca CLI directly (no shell), with a time limit. */
@@ -191,8 +224,13 @@ export const runCli: CliRunner = (args) =>
     // or the app's executable would treat the CLI arguments as a script to run.
     const env = { ...process.env }
     delete env.ELECTRON_RUN_AS_NODE
+    const cli = cliCommand()
+    if (cli === null) {
+      reject(new Error("Could not find Orca's command-line tool inside the Orca app."))
+      return
+    }
     execFile(
-      cliCommand(),
+      cli,
       [...args],
       { timeout: 15_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true, env },
       (error, stdout) => {
@@ -200,7 +238,7 @@ export const runCli: CliRunner = (args) =>
         if (stdout.trim() !== '') {
           resolve(stdout)
         } else {
-          reject(new Error(error ? reason(error) : 'The Orca CLI printed nothing.'))
+          reject(new Error(error ? tidy(error) : 'The Orca CLI printed nothing.'))
         }
       }
     )

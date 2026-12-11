@@ -1,7 +1,7 @@
 // Keeps the card of the selected thread current. No Orca or Node calls of its own: the worker
 // hands in how to find the selected thread and how to read a history, so tests hand in fakes.
 import type { History } from './history.ts'
-import type { PlanStore } from './plans.ts'
+import { createMemoryPlanStore, type PlanStore } from './plans.ts'
 import type { CardState, Changes, ThreadCard } from './protocol.ts'
 import type { Neighbour, Selected } from './selected-thread.ts'
 
@@ -12,7 +12,7 @@ export type CardSources = {
   stateSince?(sessionId: string, hostId: string | null): Promise<number | null>
   /** The git changes of a workspace folder on this machine. */
   changes?(path: string): Promise<Changes | null>
-  /** Where plans are kept across restarts of the plugin. */
+  /** Where plans are kept across restarts of the plugin; in memory only when left out. */
   plans?: PlanStore
   /** Called when the shown card changed in the background, so the panel need not ask for it. */
   changed?(card: ThreadCard): void
@@ -23,7 +23,7 @@ export type Cards = {
   /** The card of the thread selected right now. Answers from memory and reads the history in
    *  the background when it is due; `force` waits for a fresh read. */
   get(force?: boolean): Promise<CardState>
-  /** Resolves once no read is running, reads ahead included; for tests. */
+  /** Resolves once no read is running, reads ahead and git included; for tests. */
   idle(): Promise<void>
 }
 
@@ -38,6 +38,8 @@ const CHANGES_MS = 15_000
  *  ready, one read at a time, and read again when their card is older than this. */
 const AHEAD_COUNT = 4
 const AHEAD_MS = 90_000
+/** How long the last card stays up while Orca's state cannot be read. */
+const UNREADABLE_GRACE_MS = 3_000
 
 type Entry = {
   card: ThreadCard
@@ -49,11 +51,20 @@ type Entry = {
 
 export function createCards(sources: CardSources): Cards {
   const entries = new Map<string, Entry>()
+  const planStore = sources.plans ?? createMemoryPlanStore(sources.now)
   /** When each thread was last opened, as seen while another thread was selected. */
   const openedBefore = new Map<string, number>()
   let showing: string | null = null
-  /** The git numbers of each workspace folder: every thread of a workspace shares them. */
-  const gitByPath = new Map<string, { at: number; changes: Changes | null }>()
+  /** The git numbers of each workspace folder: every thread of a workspace shares them, and
+   *  git is asked by one caller at a time per folder. `at` is null until it has answered. */
+  const gitByPath = new Map<
+    string,
+    { at: number | null; changes: Changes | null; asking: Promise<void> | null }
+  >()
+  /** The thread shown last, with the stamp Orca gave its latest opening. */
+  let lastShown: { sessionId: string; openedAt: number | null } | null = null
+  /** When Orca's state was last read without trouble. */
+  let lastGoodAt: number | null = null
   let readingAhead = false
 
   /** The remembered entry of a thread, made when it is new, and marked as the most recent. */
@@ -79,6 +90,7 @@ export function createCards(sources: CardSources): Cards {
           loading: true,
           question: null,
           steps: [],
+          earlier: [],
           lastUser: null,
           earlierUser: [],
           lastAssistant: null,
@@ -108,8 +120,50 @@ export function createCards(sources: CardSources): Cards {
     return entry
   }
 
+  const quietly = <T,>(asked: Promise<T> | undefined): Promise<T | null> =>
+    asked ? asked.catch(() => null) : Promise.resolve(null)
+
+  /** The selection moves off the thread shown: its latest opening becomes "last opened". */
+  function leave(): void {
+    if (lastShown && lastShown.openedAt !== null) {
+      openedBefore.set(lastShown.sessionId, lastShown.openedAt)
+    }
+    lastShown = null
+    showing = null
+  }
+
+  /**
+   * Asks git for a folder's numbers when they are due, without anyone waiting for it: git can be
+   * slow, and the conversation must not wait. The answer goes to every remembered thread of
+   * the folder.
+   */
+  function askGit(path: string): void {
+    const known = gitByPath.get(path) ?? { at: null, changes: null, asking: null }
+    gitByPath.set(path, known)
+    if (known.asking || (known.at !== null && sources.now() - known.at < CHANGES_MS)) {
+      return
+    }
+    known.asking = quietly(sources.changes?.(path)).then((changes) => {
+      known.at = sources.now()
+      known.changes = changes
+      known.asking = null
+      for (const entry of entries.values()) {
+        if (entry.workspacePath === path) {
+          entry.card = { ...entry.card, changes }
+        }
+      }
+      const shown = showing === null ? undefined : entries.get(showing)
+      if (shown && shown.workspacePath === path) {
+        publish(shown)
+      }
+    })
+  }
+
   function entryFor(selected: Extract<Selected, { kind: 'chat' }>): Entry {
     const entry = ensure(selected, selected.workspacePath)
+    if (showing !== selected.sessionId) {
+      leave()
+    }
     // Orca stamps a thread when it is opened. The stamp seen while another thread was selected
     // is the visit before this one; the selected thread's own stamp is this visit.
     for (const [id, at] of Object.entries(selected.openedAt)) {
@@ -120,6 +174,10 @@ export function createCards(sources: CardSources): Cards {
     if (showing !== selected.sessionId) {
       showing = selected.sessionId
       entry.card = { ...entry.card, lastOpened: openedBefore.get(selected.sessionId) ?? null }
+    }
+    lastShown = {
+      sessionId: selected.sessionId,
+      openedAt: selected.openedAt[selected.sessionId] ?? null
     }
     // A thread read ahead has no git numbers of its own: show what is known for its folder.
     const known = selected.workspacePath === null ? undefined : gitByPath.get(selected.workspacePath)
@@ -157,9 +215,6 @@ export function createCards(sources: CardSources): Cards {
     })
   }
 
-  const quietly = <T,>(asked: Promise<T> | undefined): Promise<T | null> =>
-    asked ? asked.catch(() => null) : Promise.resolve(null)
-
   /** Tells the panel about a card that changed in the background, while it is the one shown. */
   function publish(entry: Entry): void {
     if (showing === entry.card.sessionId) {
@@ -171,39 +226,26 @@ export function createCards(sources: CardSources): Cards {
     const { sessionId } = entry.card
     const path = entry.workspacePath
     // Everything is asked for at once; the card is published as each answer lands, so the
-    // conversation shows as soon as Orca has answered and never waits for git.
+    // conversation shows as soon as Orca has answered. Git is asked on the side and never
+    // waited for. A read ahead leaves git alone: the shown thread keeps those numbers fresh.
     const since = () => quietly(sources.stateSince?.(sessionId, entry.hostId))
     // Unless the agent was working at the last look, the thread most likely rests: ask already.
     const sinceAsked = entry.card.state === 'working' ? null : since()
-    const known = path === null ? undefined : gitByPath.get(path)
-    // A read ahead leaves git alone: the shown thread of the workspace keeps those numbers fresh.
-    const gitDue = !ahead && path !== null && (!known || sources.now() - known.at >= CHANGES_MS)
-    entry.card = { ...entry.card, changes: known?.changes ?? null }
-    const git = gitDue
-      ? quietly(sources.changes?.(path)).then((changes) => {
-          gitByPath.set(path, { at: sources.now(), changes })
-          entry.card = { ...entry.card, changes }
-          publish(entry)
-        })
-      : null
+    entry.card = { ...entry.card, changes: path === null ? null : (gitByPath.get(path)?.changes ?? null) }
+    if (!ahead && path !== null) {
+      askGit(path)
+    }
     try {
-      const { limited, ...history } = await sources.history(sessionId, entry.hostId)
-      // A plan that has scrolled out of what Orca returns is still the plan: keep the one in
-      // memory, or after a restart the one that was saved. Otherwise what Orca returned is
-      // the truth, and it is saved (an empty plan forgets the thread).
-      const scrolledOut = history.steps.length === 0 && limited
-      let steps = history.steps
-      if (!scrolledOut) {
-        void sources.plans?.save(sessionId, steps)
-      } else if (entry.card.steps.length > 0) {
-        steps = entry.card.steps
-      } else {
-        steps = (await sources.plans?.load(sessionId)) ?? []
-      }
+      const { limited, plans, ...history } = await sources.history(sessionId, entry.hostId)
+      // The store works the checklists found into what it knows of the thread: a plan that has
+      // scrolled out of what Orca returns is still the plan, and a plan that was replaced by a
+      // new one is kept as an earlier plan.
+      const { steps, earlier } = await planStore.update(sessionId, plans, limited)
       entry.card = {
         ...entry.card,
         ...history,
         steps,
+        earlier,
         agent: history.agent ?? entry.card.agent,
         problem: null
       }
@@ -221,12 +263,12 @@ export function createCards(sources: CardSources): Cards {
     }
     publish(entry)
     if (resting) {
-      // Wait first, then copy the card: git may have updated it in the meantime.
-      const stateSince = await (sinceAsked ?? since())
+      // Wait first, then copy the card: git may have updated it in the meantime. A lookup
+      // that failed leaves the time that was known.
+      const stateSince = (await (sinceAsked ?? since())) ?? entry.card.stateSince
       entry.card = { ...entry.card, stateSince }
       publish(entry)
     }
-    await git
   }
 
   function refresh(entry: Entry, ahead = false): Promise<void> {
@@ -239,8 +281,17 @@ export function createCards(sources: CardSources): Cards {
   return {
     async get(force = false) {
       const selected = await sources.selected()
+      if (selected.kind === 'unreadable') {
+        // One failed look at Orca's state is not news: keep showing the card for a moment.
+        const shown = showing === null ? undefined : entries.get(showing)
+        if (shown && lastGoodAt !== null && sources.now() - lastGoodAt < UNREADABLE_GRACE_MS) {
+          return shown.card
+        }
+      } else {
+        lastGoodAt = sources.now()
+      }
       if (selected.kind !== 'chat') {
-        showing = null
+        leave()
         return {
           kind: 'none',
           reason: selected.kind === 'unreadable' ? 'unreadable' : 'not-a-chat',
@@ -260,8 +311,12 @@ export function createCards(sources: CardSources): Cards {
       return entry.card
     },
     async idle() {
-      while ([...entries.values()].some((entry) => entry.reading !== null)) {
-        await Promise.all([...entries.values()].map((entry) => entry.reading))
+      const running = (): (Promise<void> | null)[] => [
+        ...[...entries.values()].map((entry) => entry.reading),
+        ...[...gitByPath.values()].map((known) => known.asking)
+      ]
+      while (running().some((promise) => promise !== null)) {
+        await Promise.all(running())
       }
     }
   }
