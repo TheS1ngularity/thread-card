@@ -41,11 +41,13 @@ test('lists the steps with how many are done, and leaves the row out without a p
 test('nests side tracks under their step and counts only the steps of the plan', async () => {
   const view = await shown(samples.sideTrack)
   assert.ok(drawn(view).includes('1 of 4 done'))
+  // Side tracks are set in under their step, one level per depth.
   assert.deepEqual(
-    panel.stepTree(samples.sideTrack.steps).map((item) => (item.children ?? []).length),
-    [0, 2, 0, 0]
+    samples.sideTrack.steps.map((step) => panel.stepTitle(step).search(/\S/)),
+    [0, 0, 4, 4, 8, 0, 0]
   )
-  assert.equal(panel.stepTree(samples.sideTrack.steps)[1].children?.[1].children?.[0].label, '○ Rounding in the totals query')
+  assert.equal(panel.stepTitle(samples.sideTrack.steps[4]).trim(), '○ Rounding in the totals query')
+  assert.equal(view.findAll({ type: 'ListItem' }).filter((item) => item.props.current === true).length, 1)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   await view.unmount()
@@ -60,7 +62,7 @@ test('pressing a step drafts a message and copies it, without sending anything',
     }
   })
   const view = await mount(panel, { host })
-  await view.selectItem({ type: 'Tree' }, '3')
+  await view.press(view.findAll({ type: 'ListItem' })[3])
   assert.equal(copied.length, 1)
   assert.match(copied[0], /^Let's move on to "Update the user guide"\./)
   assert.match(copied[0], /where "Test an empty report" stands/)
@@ -101,6 +103,16 @@ test('shows the branch and its changes in one row, and the last error when there
   assert.equal(panel.changesLine({ branch: 'b', base: 'main', files: 0, added: 0, removed: 0, uncommitted: 0 }), 'No changes vs main · nothing uncommitted')
 })
 
+test('takes a card the worker pushes, unless it is for another thread', async () => {
+  const view = await shown(samples.done)
+  await view.post('card.changed', samples.question)
+  assert.ok(drawn(view).includes('Waiting on your answer'))
+  await view.post('card.changed', { ...samples.failed, sessionId: 'another-thread', title: 'Elsewhere' })
+  assert.equal(drawn(view).includes('Elsewhere'), false)
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
 test('puts an open question first and says it needs you', async () => {
   const view = await shown(samples.question)
   assert.ok(drawn(view).includes('Needs you'))
@@ -139,5 +151,26 @@ test('the refresh button asks for a fresh read', async () => {
   const view = await mount(panel, { host })
   await view.press({ label: 'Read this thread again' })
   assert.equal(asked.at(-1), true)
+  await view.unmount()
+})
+
+test('pressing the step in progress drafts a message too, and so does pressing a step again', async () => {
+  const copied: string[] = []
+  const host = mockHost({
+    requests: {
+      'card.get': () => samples.done,
+      'draft.copy': ({ text }) => (copied.push(text), { copied: true })
+    }
+  })
+  const view = await mount(panel, { host })
+  // Step 2 is the one in progress.
+  await view.press(view.findAll({ type: 'ListItem' })[2])
+  assert.equal(copied.length, 1)
+  assert.match(copied[0], /^Let's continue with the step in progress, "Test an empty report"/)
+  await view.press(view.findAll({ type: 'ListItem' })[2])
+  assert.equal(copied.length, 2)
+  assert.equal(view.findAll({ type: 'ListItem' })[2].props.current, true)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
   await view.unmount()
 })

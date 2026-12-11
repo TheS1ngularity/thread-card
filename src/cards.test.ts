@@ -5,6 +5,7 @@ import { clipboardTools } from './clipboard.ts'
 import { draftFor } from './draft.ts'
 import { parseShortstat, readChanges } from './git.ts'
 import { cliCommand, readHistory, readStateSince, stepsIn, summarize, type History } from './history.ts'
+import { createPlanStore } from './plans.ts'
 import { localPath, pickSelected, userDataDir, type Selected } from './selected-thread.ts'
 
 const A = '11111111-2222-4333-8444-555555555555'
@@ -17,7 +18,8 @@ const chat = (sessionId: string, title: string): Selected => ({
   hostId: 'local',
   workspacePath: null,
   startedAt: 500,
-  openedAt: {}
+  openedAt: {},
+  neighbours: []
 })
 const history = (over: Partial<History> = {}): History => ({
   limited: false,
@@ -159,7 +161,8 @@ test('picks the selected chat out of Orca state, preferring a custom label', () 
     hostId: null,
     workspacePath: '/repo',
     startedAt: null,
-    openedAt: {}
+    openedAt: {},
+    neighbours: []
   })
   const renamed = parts({ [local('unifiedTabs')]: [{ ...chatTab, customLabel: 'Mine' }] })
   assert.equal((pickSelected(renamed) as { title: string }).title, 'Mine')
@@ -185,7 +188,8 @@ test('finds the selected chat of a workspace that runs on a paired Orca', () => 
     hostId: HOST,
     workspacePath: null,
     startedAt: null,
-    openedAt: {}
+    openedAt: {},
+    neighbours: []
   })
 })
 
@@ -367,6 +371,10 @@ test('reads start and open times of the tabs, and the folder of a local workspac
   const picked = pickSelected(timed)
   assert.equal(picked.kind === 'chat' && picked.startedAt, 1000)
   assert.deepEqual(picked.kind === 'chat' && picked.openedAt, { [A]: 5000, [B]: 3000 })
+  // The other chats of the workspace, newest first; a terminal is not one of them.
+  assert.deepEqual(picked.kind === 'chat' && picked.neighbours, [
+    { sessionId: B, title: 'Untitled thread', agent: null, hostId: null, startedAt: null }
+  ])
   assert.equal(localPath('id::E:/work/repo', 'local'), 'E:/work/repo')
   assert.equal(localPath('id::/home/u/repo', null), '/home/u/repo')
   assert.equal(localPath('id::/home/u/repo', 'runtime:host-1'), null)
@@ -405,16 +413,17 @@ test('adds when the state began and the git changes, and asks git less often', a
   assert.equal(card.kind === 'thread' && card.stateSince, 700)
   assert.deepEqual(card.kind === 'thread' && card.changes, changes)
   assert.deepEqual(asked.sort(), ['git /repo', 'since'])
-  // While the agent works Orca's stamp moves all the time, so it is not asked for or shown.
+  // While the agent works Orca's stamp moves all the time, so it is not shown. It was asked for
+  // alongside the history this once, because the thread rested at the last look.
   state = 'working'
   now += 5_000
   card = await cards.get(true)
   assert.equal(card.kind === 'thread' && card.stateSince, null)
   assert.deepEqual(card.kind === 'thread' && card.changes, changes)
-  assert.equal(asked.length, 2)
+  assert.deepEqual(asked.slice(2), ['since'])
   now += 15_000
   await cards.get(true)
-  assert.deepEqual(asked.slice(2), ['git /repo'])
+  assert.deepEqual(asked.slice(3), ['git /repo'])
 })
 
 test('a failing git or state lookup leaves the rest of the card alone', async () => {
@@ -473,4 +482,194 @@ test('reads branch, changes against the main branch and uncommitted files from g
     uncommitted: 2
   })
   assert.equal(await readChanges('/not-a-repo', async () => null), null)
+})
+
+/** A stand-in for the plugin's storage in Orca. */
+function fakeStorage(initial: Record<string, unknown> = {}) {
+  const data: Record<string, unknown> = { ...initial }
+  return {
+    data,
+    writes: 0,
+    async get(key: string) {
+      return data[key] ?? null
+    },
+    async set(key: string, value: unknown) {
+      this.writes++
+      data[key] = JSON.parse(JSON.stringify(value))
+    }
+  }
+}
+
+test('a plan that scrolled out of view comes back after the plugin restarts', async () => {
+  const storage = fakeStorage()
+  const plan = [
+    { text: 'a', status: 'done' as const, depth: 0 },
+    { text: 'b', status: 'current' as const, depth: 0 }
+  ]
+  let next = history({ steps: plan })
+  const start = () =>
+    createCards({
+      selected: async () => chat(A, 'Plan'),
+      history: async () => next,
+      plans: createPlanStore(storage, () => 1),
+      now: () => 0
+    })
+  let cards = start()
+  await cards.get(true)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(storage.writes, 1)
+  // The plugin restarts, and the plan is no longer among the entries Orca returns.
+  next = history({ steps: [], limited: true })
+  cards = start()
+  let card = await cards.get(true)
+  assert.deepEqual(card.kind === 'thread' && card.steps, plan)
+  // Reading the same plan again does not write again.
+  assert.equal(storage.writes, 1)
+  // When the whole thread is in view and has no checklist, there is no plan: forget it.
+  next = history({ steps: [], limited: false })
+  card = await cards.get(true)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(card.kind === 'thread' && card.steps, [])
+  assert.deepEqual(storage.data.plans, {})
+})
+
+test('the plan store keeps the 50 newest threads, ignores junk and survives a broken storage', async () => {
+  let at = 0
+  const storage = fakeStorage({ plans: { junk: 'x', bad: { steps: [{ text: 1 }], at: 1 }, [B]: { steps: [{ text: 'kept', status: 'todo', depth: 0 }], at: 0 } } })
+  const store = createPlanStore(storage, () => ++at)
+  assert.equal(await store.load('junk'), null)
+  assert.equal(await store.load('bad'), null)
+  assert.equal((await store.load(B))?.[0].text, 'kept')
+  for (let i = 0; i < 51; i++) {
+    await store.save(`thread-${i}`, [{ text: `step ${i}`, status: 'todo', depth: 0 }])
+  }
+  const kept = Object.keys(storage.data.plans as object)
+  assert.equal(kept.length, 50)
+  assert.equal(kept.includes(B), false)
+  assert.equal(kept.includes('thread-0'), false)
+  assert.equal(kept.includes('thread-50'), true)
+  const broken = createPlanStore({ get: async () => { throw new Error('denied') }, set: async () => { throw new Error('denied') } })
+  assert.equal(await broken.load(A), null)
+  await broken.save(A, [{ text: 'x', status: 'todo', depth: 0 }])
+  assert.equal((await broken.load(A))?.[0].text, 'x')
+})
+
+test('pushes the card as each answer lands: the talk first, without waiting for git', async () => {
+  const pushed: string[] = []
+  let releaseGit = () => {}
+  const git = new Promise<void>((resolve) => (releaseGit = resolve))
+  const changes = { branch: 'b', base: 'main', files: 0, added: 0, removed: 0, uncommitted: 0 }
+  const cards = createCards({
+    selected: async () => ({ ...chat(A, 'Fast'), workspacePath: '/repo' }),
+    history: async () => history(),
+    stateSince: async () => 700,
+    changes: async () => (await git, changes),
+    changed: (card) => pushed.push(`${card.loading ? 'loading' : 'read'} since:${card.stateSince} git:${card.changes !== null}`),
+    now: () => 1_000
+  })
+  await cards.get()
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  // The conversation and the time are in while git is still out.
+  assert.deepEqual(pushed, ['read since:null git:false', 'read since:700 git:false'])
+  releaseGit()
+  await cards.idle()
+  assert.equal(pushed[pushed.length - 1], 'read since:700 git:true')
+})
+
+test('pushes nothing for a thread that is no longer the one shown', async () => {
+  const pushed: string[] = []
+  let selected = chat(A, 'First')
+  let release = () => {}
+  const slow = new Promise<void>((resolve) => (release = resolve))
+  const cards = createCards({
+    selected: async () => selected,
+    history: async (id) => (id === A ? (await slow, history()) : history()),
+    changed: (card) => pushed.push(card.sessionId),
+    now: () => 1_000
+  })
+  await cards.get()
+  selected = chat(B, 'Second')
+  await cards.get()
+  release()
+  await cards.idle()
+  assert.deepEqual([...new Set(pushed)], [B])
+})
+
+test('remembers the main branch of a folder, and looks again when it stops answering', async () => {
+  const asked: string[] = []
+  let diffWorks = true
+  const run = async (_cwd: string, args: readonly string[]) => {
+    const line = args.join(' ')
+    asked.push(line)
+    if (line.startsWith('rev-parse --abbrev-ref')) return 'feature\n'
+    if (line.startsWith('symbolic-ref')) return 'origin/main\n'
+    if (line.startsWith('diff')) return diffWorks ? ' 1 file changed, 1 insertion(+)\n' : null
+    if (line.startsWith('status')) return ''
+    return null
+  }
+  const bases = new Map<string, string>()
+  await readChanges('/repo', run, bases)
+  await readChanges('/repo', run, bases)
+  assert.equal(asked.filter((line) => line.startsWith('symbolic-ref')).length, 1)
+  diffWorks = false
+  assert.equal((await readChanges('/repo', run, bases))?.base, null)
+  await readChanges('/repo', run, bases)
+  assert.equal(asked.filter((line) => line.startsWith('symbolic-ref')).length, 2)
+})
+
+const C = 'cccccccc-1111-4222-8333-444444444444'
+const neighbour = (sessionId: string, title: string) => ({ sessionId, title, agent: 'claude', hostId: 'local', startedAt: 1 })
+
+test('reads the most recently opened other threads ahead, so a switch shows at once', async () => {
+  let now = 1_000
+  const reads: string[] = []
+  const gits: string[] = []
+  const pushed: string[] = []
+  let selected: Selected = { ...chat(A, 'First'), workspacePath: '/repo', neighbours: [neighbour(B, 'Second'), neighbour(C, 'Third')] }
+  const cards = createCards({
+    selected: async () => selected,
+    history: async (id) => (reads.push(id), history({ lastUser: `asked in ${id}` })),
+    changes: async (path) => (gits.push(path), { branch: 'b', base: 'main', files: 0, added: 0, removed: 0, uncommitted: 0 }),
+    changed: (card) => pushed.push(card.sessionId),
+    now: () => now
+  })
+  // The panel asks again and again; each ask moves the reading ahead on by one thread.
+  for (let i = 0; i < 4; i++) {
+    await cards.get()
+    await cards.idle()
+  }
+  assert.deepEqual(reads, [A, B, C])
+  // Git is asked once for the folder, and nothing is pushed for threads that are not shown.
+  assert.deepEqual(gits, ['/repo'])
+  assert.deepEqual([...new Set(pushed)], [A])
+  // Switching to a thread read ahead: its content and the folder's git numbers are there at once.
+  selected = { ...chat(B, 'Second'), workspacePath: '/repo', neighbours: [neighbour(A, 'First'), neighbour(C, 'Third')] }
+  const card = await cards.get()
+  assert.equal(card.kind === 'thread' && card.loading, false)
+  assert.equal(card.kind === 'thread' && card.lastUser, `asked in ${B}`)
+  assert.equal(card.kind === 'thread' && card.changes?.branch, 'b')
+  await cards.idle()
+  assert.deepEqual(reads, [A, B, C])
+  // After a while the cards read ahead are refreshed, one per ask.
+  now += 90_000
+  for (let i = 0; i < 4; i++) {
+    await cards.get()
+    await cards.idle()
+  }
+  assert.deepEqual(reads.slice(3).sort(), [A, B, C].sort())
+})
+
+test('reads ahead at most four threads', async () => {
+  const reads = new Set<string>()
+  const ids = [1, 2, 3, 4, 5, 6].map((n) => `${n}${B.slice(1)}`)
+  const cards = createCards({
+    selected: async () => ({ ...chat(A, 'First'), neighbours: ids.map((id) => neighbour(id, id)) }),
+    history: async (id) => (reads.add(id), history()),
+    now: () => 1_000
+  })
+  for (let i = 0; i < 10; i++) {
+    await cards.get()
+    await cards.idle()
+  }
+  assert.deepEqual([...reads], [A, ...ids.slice(0, 4)])
 })

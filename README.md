@@ -60,25 +60,30 @@ Without a checklist the row is simply left out.
 ## What it reads, and what it does not do
 
 Thread Card changes nothing in your threads, sends nothing to an agent, and makes no network
-requests of its own. It keeps the cards in memory and stores nothing. The one thing it writes is
-your clipboard, and only when you press a step: it runs the system's own clipboard tool
-(`clip.exe`, `pbcopy`, or `wl-copy`, `xclip` or `xsel`).
+requests of its own. It writes two things:
+
+- **Your clipboard**, and only when you press a step: it runs the system's own clipboard tool
+  (`clip.exe`, `pbcopy`, or `wl-copy`, `xclip` or `xsel`).
+- **Its own storage in Orca** (the `storage:own` capability): the steps of the plan of up to 50
+  threads, so a plan survives a restart. Nothing else of a thread is stored.
 
 To do its job it reads three things:
 
 1. **Which thread is selected.** Orca has no plugin API for this yet, so the plugin opens the state
-   file Orca keeps for its own use (`profile-state.db` in Orca's data folder), read-only, about
-   once a second while the panel is in view, and closes it again each time.
+   file Orca keeps for its own use (`profile-state.db` in Orca's data folder), read-only, a few
+   times a second while the panel is in view, and closes it again each time.
 2. **That thread's recent history.** It runs Orca's own CLI, `orca agent read` and
-   `orca agent show`, for the selected thread only: every few seconds while the agent works,
-   less often when it rests.
+   `orca agent show`, for the selected thread: every few seconds while the agent works, less
+   often when it rests. So that a switch shows at once, it also reads ahead: the same two
+   commands for the four other threads of the workspace you opened most recently, one at a
+   time, about every 90 seconds while the panel is in view. Those cards stay in memory.
 3. **The workspace's git changes.** For a workspace on this machine it runs local `git`
    (`rev-parse`, `diff --shortstat`, `status`) in the workspace folder, about every 15 seconds.
    It takes no git locks, never fetches, and turns off the programs a repository's config could
    make git run.
 
 Because of step 1 it needs Orca's `trusted-worker` level: its code runs as a Node.js process with
-your user account's access. It asks for no other capability. The code is small; please read
+your user account's access. The only capability it asks for is its own storage. The code is small; please read
 `src/` before you approve it.
 
 ## Limits
@@ -86,6 +91,9 @@ your user account's access. It asks for no other capability. The code is small; 
 - The selected thread comes from Orca's private state, not from a supported API. An Orca update
   can change that layout. The card then says it cannot tell which thread is selected. It does not
   guess.
+- The card follows a switch about a second and a half after the click. Orca writes down the
+  newly selected thread about 1.3 seconds after the click (measured on Orca 1.4.302), and a
+  plugin cannot see it sooner. A thread that was not read ahead takes half a second more.
 - Orca hands over the newest 100 entries of a thread. In a very long turn full of tool calls,
   your last message can fall outside that window and the row is left out.
 - It shows chat threads. With a terminal or a file selected it says so.
@@ -94,8 +102,8 @@ your user account's access. It asks for no other capability. The code is small; 
 - "Last opened" is known once the plugin has seen the thread while another one was selected.
   For the thread that is open when Orca starts, it is left out.
 - Workspace changes are shown for workspaces on this machine, not for paired machines or WSL.
-- A plan that has scrolled out of the newest 100 entries is remembered only while the plugin
-  keeps running.
+- A plan that has scrolled out of the newest 100 entries is shown as it was last seen: steps
+  ticked off after that are not picked up until the agent repeats the checklist.
 
 ## Develop
 
@@ -114,6 +122,7 @@ Where things are:
 - `src/history.ts` reads a thread's history with the Orca CLI and boils it down.
 - `src/git.ts` reads the workspace's changes with local git.
 - `src/draft.ts` writes the next message for a pressed step; `src/clipboard.ts` copies it.
+- `src/plans.ts` keeps each thread's plan in the plugin's storage.
 - `src/cards.ts` decides when to read again and remembers recent threads.
 - `src/worker.ts` wires those together and answers the panel.
 - `src/panel.tsx` draws the card with Orca's own components.

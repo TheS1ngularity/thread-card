@@ -20,9 +20,7 @@ import {
   Spinner,
   Stack,
   Text,
-  Tree,
-  type PanelContext,
-  type TreeItem
+  type PanelContext
 } from 'orca'
 import { draftFor } from './draft.ts'
 import type { CardState, Changes, Step, ThreadCard } from './protocol.ts'
@@ -35,8 +33,9 @@ const failure = atom<string | null>(null)
 /** The message drafted by the last press on a step, until it is dismissed. */
 const draft = atom<{ text: string; copied: boolean } | null>(null)
 
-/** How often the panel asks which thread is selected, while it is in view. */
-const ASK_EVERY_MS = 1_000
+/** How often the panel asks which thread is selected, while it is in view. The answer comes
+ *  from the worker's memory, so asking often is cheap; fresh reads are pushed by the worker. */
+const ASK_EVERY_MS = 150
 const SNIPPET_CHARS = 110
 
 let asking = false
@@ -60,6 +59,15 @@ async function ask(force: boolean, signal?: AbortSignal): Promise<void> {
 
 /** Runs once before the first render; the returned function runs when the panel closes. */
 export function setup(ctx: PanelContext): () => void {
+  // The worker posts the card when a read finishes; take it unless another thread is shown by now.
+  ctx.subscriptions.push(
+    plugin.on('card.changed', (posted) => {
+      const shown = read(card)
+      if (shown === null || (shown.kind === 'thread' && shown.sessionId === posted.sessionId)) {
+        set(card, posted)
+      }
+    })
+  )
   void ask(false, ctx.signal)
   const timer = setInterval(() => {
     if (read(ctx.visible)) {
@@ -90,24 +98,15 @@ function stateBadge(thread: ThreadCard) {
 
 const STEP_MARK: Record<Step['status'], string> = { done: '✓', current: '▸', todo: '○' }
 
-/** The flat, depth-marked steps as the nested items a Tree draws; keys are positions in `steps`. */
-export function stepTree(steps: readonly Step[]): TreeItem[] {
-  const roots: (TreeItem & { children: TreeItem[] })[] = []
-  const open: { depth: number; item: TreeItem & { children: TreeItem[] } }[] = []
-  steps.forEach((step, index) => {
-    const item = { key: String(index), label: `${STEP_MARK[step.status]} ${step.text}`, children: [] }
-    while (open.length > 0 && open[open.length - 1].depth >= step.depth) {
-      open.pop()
-    }
-    ;(open.length > 0 ? open[open.length - 1].item.children : roots).push(item)
-    open.push({ depth: step.depth, item })
-  })
-  return roots
+/** A step's line in the list: side tracks are set in under the step they branched from. */
+export function stepTitle(step: Step): string {
+  // Non-breaking spaces, so the indent survives where ordinary spaces would be collapsed.
+  return `${'\u00A0'.repeat(step.depth * 4)}${STEP_MARK[step.status]} ${step.text}`
 }
 
 /** Drafts the next message about one step and puts it on the clipboard; nothing is sent. */
-async function draftStep(steps: readonly Step[], key: string): Promise<void> {
-  const text = draftFor(steps, Number(key))
+async function draftStep(steps: readonly Step[], index: number): Promise<void> {
+  const text = draftFor(steps, index)
   if (text === null) {
     return
   }
@@ -150,14 +149,16 @@ function progressRow(steps: readonly Step[]) {
   return (
     <Collapsible title="Progress" description={`${done} of ${plan.length} done`} defaultOpen>
       <Stack gap="xs">
-        <Tree
-          label="Steps of the plan"
-          items={stepTree(steps)}
-          selected={current < 0 ? undefined : String(current)}
-          defaultExpanded={steps.map((_, index) => String(index))}
-          onSelect={({ key }) => draftStep(steps, key)}
-          onAction={({ key }) => draftStep(steps, key)}
-        />
+        <List label="Steps of the plan">
+          {steps.map((step, index) => (
+            // Each step is a button of its own, so every press drafts, the current step included.
+            <ListItem
+              title={stepTitle(step)}
+              current={index === current}
+              onPress={() => draftStep(steps, index)}
+            />
+          ))}
+        </List>
         <Text muted size="xs">
           Press a step to draft your next message about it.
         </Text>

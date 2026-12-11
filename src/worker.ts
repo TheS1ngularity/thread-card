@@ -1,11 +1,13 @@
 // The plugin's worker. For `card.get` it only reads: it finds the selected thread in Orca's state
-// file and reads that thread's history with Orca's CLI, and keeps the cards in memory only. For
+// file and reads that thread's history with Orca's CLI. The cards live in memory; only each
+// thread's plan is saved, in the plugin's own storage, so it survives a restart. For
 // `draft.copy` it puts a drafted message on the clipboard. It never sends anything to an agent.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createCards } from './cards.ts'
 import { copyText } from './clipboard.ts'
 import { readChanges } from './git.ts'
 import { readHistory, readStateSince } from './history.ts'
+import { createPlanStore } from './plans.ts'
 import { readSelected } from './selected-thread.ts'
 
 /** Longest drafted message the worker will copy. */
@@ -17,6 +19,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     history: (sessionId, hostId) => readHistory(sessionId, hostId),
     stateSince: (sessionId, hostId) => readStateSince(sessionId, hostId),
     changes: (path) => readChanges(path),
+    plans: createPlanStore(orca.storage),
+    changed: (card) => {
+      try {
+        orca.panels.post('card.changed', card)
+      } catch {
+        // The panel asks again by itself; a refused post only costs a moment.
+      }
+    },
     now: () => Date.now()
   })
   orca.panels.handle('card.get', (input) => cards.get(input?.force === true))

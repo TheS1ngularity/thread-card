@@ -69,6 +69,10 @@ export type NoCard = {
 export type CardState = ThreadCard | NoCard
 
 declare module 'orca' {
+  interface PluginPanelEvents {
+    /** The card of the selected thread, posted when a read finished in the background. */
+    'card.changed': ThreadCard
+  }
   interface PluginRequests {
     /** The card of the selected thread. `force` reads its history again before answering. */
     'card.get': { input: { force?: boolean }; output: CardState }

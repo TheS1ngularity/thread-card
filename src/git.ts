@@ -33,14 +33,23 @@ export function parseShortstat(output: string): { files: number; added: number; 
   }
 }
 
+/** The main branch found for each folder, so later reads skip the search for it. */
+const knownBases = new Map<string, string>()
+
 /** The branch, what it changed against the project's main branch, and what is not committed. */
-export async function readChanges(path: string, run: GitRunner = runGit): Promise<Changes | null> {
+export async function readChanges(
+  path: string,
+  run: GitRunner = runGit,
+  bases: Map<string, string> = knownBases
+): Promise<Changes | null> {
   const head = (await run(path, ['rev-parse', '--abbrev-ref', 'HEAD']))?.trim()
   if (!head) {
     return null
   }
   const branch = head === 'HEAD' ? ((await run(path, ['rev-parse', '--short', 'HEAD']))?.trim() ?? 'detached') : head
-  let base = (await run(path, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']))?.trim() || null
+  let base =
+    bases.get(path) ??
+    ((await run(path, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']))?.trim() || null)
   for (const candidate of base ? [] : BASES) {
     if ((await run(path, ['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`])) !== null) {
       base = candidate
@@ -51,6 +60,12 @@ export async function readChanges(path: string, run: GitRunner = runGit): Promis
     base ? run(path, ['diff', '--shortstat', '--no-ext-diff', '--no-textconv', '--merge-base', base]) : null,
     run(path, ['status', '--porcelain=v1', '--untracked-files=normal'])
   ])
+  // Remember a main branch that answered; forget one that stopped answering.
+  if (base && diff !== null) {
+    bases.set(path, base)
+  } else {
+    bases.delete(path)
+  }
   return {
     branch,
     base: diff === null ? null : base,

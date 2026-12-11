@@ -21,9 +21,23 @@ export type Selected =
       startedAt: number | null
       /** When each chat of the workspace was last opened, by session id; the selected one included. */
       openedAt: Record<string, number>
+      /** The workspace's other chats that were opened most recently, newest first. */
+      neighbours: Neighbour[]
     }
   | { kind: 'other'; detail: string }
   | { kind: 'unreadable'; detail: string }
+
+/** Another chat of the selected thread's workspace. */
+export type Neighbour = {
+  sessionId: string
+  title: string
+  agent: string | null
+  hostId: string | null
+  startedAt: number | null
+}
+
+/** How many neighbours are named. */
+const NEIGHBOURS = 6
 
 /** Reads one part of Orca's state by its domain and key; undefined when it is absent. */
 export type PartReader = (domain: string, key: readonly string[]) => unknown
@@ -117,8 +131,21 @@ export function pickSelected(part: PartReader): Selected {
   if (!isChat || !sessionId) {
     return { kind: 'other', detail: 'The selected tab is not a chat thread.' }
   }
+  const neighbours = tabs
+    .filter((item) => item.contentType === 'agent-session' && item.entityId !== sessionId)
+    .filter((item) => SESSION_ID.test(text(item.entityId) ?? '') && time(item.lastFocusedAt) !== null)
+    .sort((a, b) => (time(b.lastFocusedAt) ?? 0) - (time(a.lastFocusedAt) ?? 0))
+    .slice(0, NEIGHBOURS)
+    .map((item) => ({
+      sessionId: text(item.entityId) ?? '',
+      title: text(item.customLabel) ?? text(item.label) ?? 'Untitled thread',
+      agent: text(item.agentSessionAgent),
+      hostId: text(item.executionHostId) ?? host,
+      startedAt: time(item.createdAt)
+    }))
   return {
     kind: 'chat',
+    neighbours,
     sessionId,
     title: text(tab?.customLabel) ?? text(tab?.label) ?? 'Untitled thread',
     agent: text(tab?.agentSessionAgent),
