@@ -1,0 +1,142 @@
+// Finds the chat thread that is selected in Orca's window.
+//
+// Orca has no plugin API for this yet, so it is read from the state file Orca keeps for its own
+// use (`profile-state.db`). The file is opened read-only, read, and closed again each time.
+// Its layout is Orca's private business and may change: every step here fails soft and says why.
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
+export type Selected =
+  | {
+      kind: 'chat'
+      sessionId: string
+      title: string
+      agent: string | null
+      /** The Orca host that runs the thread: `local`, `runtime:<id>` for a paired Orca, or null. */
+      hostId: string | null
+    }
+  | { kind: 'other'; detail: string }
+  | { kind: 'unreadable'; detail: string }
+
+/** Reads one part of Orca's state by its domain and key; undefined when it is absent. */
+export type PartReader = (domain: string, key: readonly string[]) => unknown
+
+/** Where Orca keeps the tabs of workspaces on this machine, and of those on another host. */
+const LOCAL = 'workspaceSession'
+const BY_HOST = 'workspaceSessionsByHostId'
+
+type Env = Record<string, string | undefined>
+
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const TAB_PREFIX = 'structured-agent-session-'
+
+/** The folder where Orca keeps its data on this machine. */
+export function userDataDir(
+  env: Env = process.env,
+  platform: string = process.platform,
+  home: string = homedir()
+): string {
+  if (env.ORCA_USER_DATA_PATH) {
+    return env.ORCA_USER_DATA_PATH
+  }
+  if (platform === 'win32') {
+    return join(env.APPDATA ?? join(home, 'AppData', 'Roaming'), 'orca')
+  }
+  if (platform === 'darwin') {
+    return join(home, 'Library', 'Application Support', 'orca')
+  }
+  return join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'orca')
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function records(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value) ? value.filter(isRecord) : []
+}
+
+function text(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
+}
+
+/** Picks the selected chat out of Orca's workspace state. Pure: `part` does the reading. */
+export function pickSelected(part: PartReader): Selected {
+  const workspace = part(LOCAL, ['activeWorktreeId'])
+  if (typeof workspace !== 'string' || workspace === '') {
+    return { kind: 'other', detail: 'No workspace is open.' }
+  }
+  const host = text(part(LOCAL, ['activeWorkspaceExecutionHostId']))
+  // A workspace on another host has its tabs filed under that host; try the likelier place first.
+  const places: (() => (name: string) => unknown)[] = [
+    () => (name) => part(LOCAL, [name, workspace]),
+    () => (name) => (host ? part(BY_HOST, [host, name, workspace]) : undefined)
+  ]
+  if (host && host !== 'local') {
+    places.reverse()
+  }
+  const read =
+    places.map((place) => place()).find((candidate) => candidate('tabGroups') !== undefined) ??
+    (() => undefined)
+  const groups = records(read('tabGroups'))
+  const groupId = read('activeGroupIdByWorktree')
+  const group = groups.find((item) => item.id === groupId) ?? (groups.length === 1 ? groups[0] : undefined)
+  const tabId = group?.activeTabId
+  if (typeof tabId !== 'string' || tabId === '') {
+    return { kind: 'other', detail: 'No chat thread is selected.' }
+  }
+  const tab = records(read('unifiedTabs')).find((item) => item.id === tabId)
+  const fromTabId = tabId.startsWith(TAB_PREFIX) ? tabId.slice(TAB_PREFIX.length) : null
+  const sessionId = [text(tab?.entityId), fromTabId].find(
+    (candidate): candidate is string => candidate !== null && SESSION_ID.test(candidate)
+  )
+  const isChat = tab ? tab.contentType === 'agent-session' : fromTabId !== null
+  if (!isChat || !sessionId) {
+    return { kind: 'other', detail: 'The selected tab is not a chat thread.' }
+  }
+  return {
+    kind: 'chat',
+    sessionId,
+    title: text(tab?.customLabel) ?? text(tab?.label) ?? 'Untitled thread',
+    agent: text(tab?.agentSessionAgent),
+    hostId: text(tab?.executionHostId) ?? host
+  }
+}
+
+function profileStatePath(dataDir: string): string {
+  const index: unknown = JSON.parse(readFileSync(join(dataDir, 'orca-profile-index.json'), 'utf8'))
+  const profile = isRecord(index) ? text(index.activeProfileId) : null
+  if (!profile || !/^[\w.-]+$/.test(profile)) {
+    throw new Error('Orca names no active profile.')
+  }
+  return join(dataDir, 'profiles', profile, 'profile-state.db')
+}
+
+/** Reads Orca's state file and picks the selected chat. Never throws. */
+export async function readSelected(dataDir: string = userDataDir()): Promise<Selected> {
+  let sqlite: typeof import('node:sqlite')
+  try {
+    sqlite = await import('node:sqlite')
+  } catch {
+    return { kind: 'unreadable', detail: 'This Orca runs plugins on a Node.js without SQLite.' }
+  }
+  try {
+    const database = new sqlite.DatabaseSync(profileStatePath(dataDir), { readOnly: true })
+    try {
+      const query = database.prepare(
+        'SELECT payload FROM profile_state_document_parts WHERE domain = ? AND part_key = ?'
+      )
+      return pickSelected((domain, key) => {
+        const row = query.get(domain, JSON.stringify(key))
+        const payload = isRecord(row) ? row.payload : undefined
+        return typeof payload === 'string' ? (JSON.parse(payload) as unknown) : undefined
+      })
+    } finally {
+      database.close()
+    }
+  } catch (error) {
+    const why = error instanceof Error ? error.message : String(error)
+    return { kind: 'unreadable', detail: `Orca's state could not be read: ${why}` }
+  }
+}

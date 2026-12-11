@@ -1,0 +1,26 @@
+{
+  "manifestVersion": 2,
+  "id": "thread-card",
+  "name": "Thread Card",
+  "version": "0.1.0",
+  "description": "A compact sidebar card for the chat thread you have selected: its state, what you last asked, what the agent last said, and any question waiting on you.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.246"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "thread-card",
+        "title": "Thread Card",
+        "icon": "agent",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  },
+  "capabilities": []
+}
