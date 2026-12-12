@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import { tidy } from './programs.ts'
-import type { Step } from './protocol.ts'
+import { SESSION_ID, type Step } from './protocol.ts'
 
 export type History = {
   /** True when the thread has more entries than the read returned. */
@@ -25,7 +25,6 @@ export type History = {
 /** Runs the Orca CLI with these arguments and resolves with what it printed. */
 export type CliRunner = (args: readonly string[]) => Promise<string>
 
-const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 /** A paired Orca server's host id; the part after the colon is what `--environment` takes. */
 const PAIRED_HOST = /^runtime:([\w-]{1,64})$/
 /** The newest entries Orca returns in one read; its own maximum. */

@@ -197,6 +197,49 @@ test('finds the selected chat of a workspace that runs on a paired Orca', () => 
   })
 })
 
+test('a thread Orca named after the agent is a chat like any other', async () => {
+  const named = 'claude_62dfef2b_6cb7_41de_897b_f246404c9880'
+  const tab = { ...chatTab, id: `structured-agent-session-${named}`, entityId: named }
+  const picked = pickSelected(
+    parts({ [local('tabGroups')]: [{ id: 'g1', activeTabId: tab.id }], [local('unifiedTabs')]: [tab, chatTab] })
+  )
+  assert.equal(picked.kind === 'chat' ? picked.sessionId : picked.detail, named)
+  // The same thread as a neighbour of another one.
+  const beside = pickSelected(parts({ [local('unifiedTabs')]: [chatTab, { ...tab, lastFocusedAt: 5 }] }))
+  assert.deepEqual(beside.kind === 'chat' ? beside.neighbours.map((item) => item.sessionId) : [], [named])
+  const calls: (readonly string[])[] = []
+  await readHistory(named, null, async (args) => {
+    calls.push(args)
+    return JSON.stringify({ result: { entries: [] } })
+  })
+  assert.deepEqual(calls, [['agent', 'read', `orca_session_id:${named}`, '--limit', '100', '--json']])
+  // Nothing that could be read as an option or a path gets through.
+  for (const bad of ['--help', 'a b c d e f g', '../../etc/passwd', 'short', `${named};rm`]) {
+    const odd = { ...chatTab, id: `structured-agent-session-${bad}`, entityId: bad }
+    const result = pickSelected(parts({ [local('tabGroups')]: [{ id: 'g1', activeTabId: odd.id }], [local('unifiedTabs')]: [odd] }))
+    assert.equal(result.kind, 'other')
+    await assert.rejects(readHistory(bad, null, async () => '{}'))
+  }
+})
+
+test('with no tab named by a tab group, the workspace own record of the selected tab is used', () => {
+  const noGroupTab = { [local('tabGroups')]: [{ id: 'g1', activeTabId: null }], [local('activeTabIdByWorktree')]: chatTab.id }
+  const picked = pickSelected(parts(noGroupTab))
+  assert.equal(picked.kind === 'chat' ? picked.sessionId : picked.detail, A)
+  // Two groups and none marked as the active one.
+  const split = pickSelected(
+    parts({
+      [local('tabGroups')]: [{ id: 'g1', activeTabId: 'term-1' }, { id: 'g2', activeTabId: chatTab.id }],
+      [local('activeGroupIdByWorktree')]: 'gone',
+      [local('activeTabIdByWorktree')]: chatTab.id
+    })
+  )
+  assert.equal(split.kind === 'chat' ? split.sessionId : split.detail, A)
+  // A tab that was closed since is not believed.
+  const closed = pickSelected(parts({ ...noGroupTab, [local('unifiedTabs')]: [] }))
+  assert.deepEqual(closed, { kind: 'other', detail: 'No chat thread is selected.' })
+})
+
 test('a terminal tab, no tab, no workspace or an odd layout is not a chat', () => {
   const terminal = parts({ [local('tabGroups')]: [{ id: 'g1', activeTabId: 'term-1' }] })
   assert.equal(pickSelected(terminal).kind, 'other')

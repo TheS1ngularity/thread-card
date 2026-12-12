@@ -25,6 +25,13 @@ export type Changes = {
   uncommitted: number | null
 }
 
+/**
+ * What Orca's id of a chat looks like. Most are a UUID; a thread Orca took over from an agent's
+ * own records is named after it (`claude_62df…_9880`). Letters, digits, `_` and `-` only, because
+ * the id is handed to the Orca CLI as part of an argument.
+ */
+export const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/
+
 /** What the panel shows for the chat thread that is selected in Orca. */
 export type ThreadCard = {
   kind: 'thread'

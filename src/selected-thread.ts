@@ -7,6 +7,7 @@ import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { tidy } from './programs.ts'
+import { SESSION_ID } from './protocol.ts'
 
 export type Selected =
   | {
@@ -49,7 +50,6 @@ const BY_HOST = 'workspaceSessionsByHostId'
 
 type Env = Record<string, string | undefined>
 
-const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const TAB_PREFIX = 'structured-agent-session-'
 
 /** The folder where Orca keeps its data on this machine. */
@@ -119,11 +119,15 @@ export function pickSelected(part: PartReader): Selected {
   const groups = records(read('tabGroups'))
   const groupId = read('activeGroupIdByWorktree')
   const group = groups.find((item) => item.id === groupId) ?? (groups.length === 1 ? groups[0] : undefined)
-  const tabId = group?.activeTabId
-  if (typeof tabId !== 'string' || tabId === '') {
+  const tabs = records(read('unifiedTabs'))
+  // Orca also keeps the selected tab per workspace. It is the second choice, for when no tab
+  // group names one, and only believed when that tab is still open.
+  const perWorkspace = text(read('activeTabIdByWorktree'))
+  const tabId =
+    text(group?.activeTabId) ?? (perWorkspace && tabs.some((item) => item.id === perWorkspace) ? perWorkspace : null)
+  if (tabId === null) {
     return { kind: 'other', detail: 'No chat thread is selected.' }
   }
-  const tabs = records(read('unifiedTabs'))
   const tab = tabs.find((item) => item.id === tabId)
   const fromTabId = tabId.startsWith(TAB_PREFIX) ? tabId.slice(TAB_PREFIX.length) : null
   const sessionId = [text(tab?.entityId), fromTabId].find(
