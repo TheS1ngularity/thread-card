@@ -84,7 +84,12 @@ test('follows a switch to another thread and remembers the one before', async ()
   selected = chat(A, 'First thread')
   const back = await cards.get()
   assert.equal(back.kind === 'thread' && back.lastUser, `asked in ${A}`)
-  assert.deepEqual(reads, [A, B])
+  // A switch back reads that thread again at once, even though its card is still fresh.
+  await cards.idle()
+  assert.deepEqual(reads, [A, B, A])
+  await cards.get()
+  await cards.idle()
+  assert.deepEqual(reads, [A, B, A])
 })
 
 test('reads more often while the agent works, and force reads now', async () => {
@@ -172,7 +177,7 @@ test('picks the selected chat out of Orca state, preferring a custom label', () 
   assert.equal((pickSelected(renamed) as { title: string }).title, 'Mine')
 })
 
-test('finds the selected chat of a workspace that runs on a paired Orca', () => {
+test('in a workspace on a paired Orca, an old selection is not trusted', () => {
   const remote = parts({
     'workspaceSession|["activeWorkspaceExecutionHostId"]': HOST,
     [local('tabGroups')]: undefined,
@@ -184,17 +189,21 @@ test('finds the selected chat of a workspace that runs on a paired Orca', () => 
       { id: `structured-agent-session-${B}`, entityId: B, contentType: 'agent-session', label: 'Far away', executionHostId: HOST }
     ]
   })
-  assert.deepEqual(pickSelected(remote), {
-    kind: 'chat',
-    sessionId: B,
-    title: 'Far away',
-    agent: null,
-    hostId: HOST,
-    workspacePath: null,
-    startedAt: null,
-    openedAt: {},
-    neighbours: []
+  assert.deepEqual(pickSelected(remote), { kind: 'remote', workspace: 'repo' })
+})
+
+test('in a workspace on a paired Orca, the card says it cannot follow and reads nothing', async () => {
+  const reads: string[] = []
+  const cards = createCards({
+    selected: async () => ({ kind: 'remote', workspace: 'evaluator' }),
+    history: async (id) => (reads.push(id), history()),
+    now: () => 1_000
   })
+  const card = await cards.get()
+  assert.equal(card.kind === 'none' && card.reason, 'remote')
+  assert.match(card.kind === 'none' ? card.detail : '', /"evaluator" runs on another machine/)
+  await cards.idle()
+  assert.deepEqual(reads, [])
 })
 
 test('a thread Orca named after the agent is a chat like any other', async () => {
@@ -719,15 +728,16 @@ test('reads the most recently opened other threads ahead, so a switch shows at o
   assert.equal(card.kind === 'thread' && card.loading, false)
   assert.equal(card.kind === 'thread' && card.lastUser, `asked in ${B}`)
   assert.equal(card.kind === 'thread' && card.changes?.branch, 'b')
+  // ...and it is read again at once, so the panel can show it fresh.
   await cards.idle()
-  assert.deepEqual(reads, [A, B, C])
+  assert.deepEqual(reads, [A, B, C, B])
   // After a while the cards read ahead are refreshed, one per ask.
   now += 90_000
   for (let i = 0; i < 4; i++) {
     await cards.get()
     await cards.idle()
   }
-  assert.deepEqual(reads.slice(3).sort(), [A, B, C].sort())
+  assert.deepEqual(reads.slice(4).sort(), [A, B, C].sort())
 })
 
 test('reads ahead at most four threads', async () => {
@@ -761,27 +771,42 @@ test('tells an updated plan from a new one by the steps they share', () => {
   assert.equal(samePlan(plan('a', 'b'), plan('a', 'b', 'c', 'd', 'e')), true)
 })
 
-test('an update replaces the plan, a new plan moves the old one to earlier plans', () => {
+test('an update replaces the plan, a new plan moves a finished one to earlier plans', () => {
   let plans = mergePlans([], [plan('~ a', 'b')], 10)
   assert.deepEqual(plans, [{ steps: plan('~ a', 'b'), at: 10 }])
   plans = mergePlans(plans, [plan('x a', '~ b')], 20)
   assert.deepEqual(plans, [{ steps: plan('x a', '~ b'), at: 20 }])
   // Seeing the same checklist again changes nothing, not even its date.
   assert.deepEqual(mergePlans(plans, [plan('x a', '~ b')], 30), plans)
+  // While the plan has open steps, a checklist in other words is the same plan, rewritten.
+  plans = mergePlans(plans, [plan('~ e', 'f')], 35)
+  assert.deepEqual(plans, [{ steps: plan('~ e', 'f'), at: 35 }])
+  plans = mergePlans(plans, [plan('x e', 'x f')], 38)
+  // Once it is finished, a different checklist is a new plan.
   plans = mergePlans(plans, [plan('~ c', 'd')], 40)
-  assert.deepEqual(plans.map((known) => known.steps[0].text), ['a', 'c'])
+  assert.deepEqual(plans.map((known) => known.steps[0].text), ['e', 'c'])
   // Orca still returns both checklists: nothing is doubled, and the order holds.
-  plans = mergePlans(plans, [plan('x a', '~ b'), plan('x c', '~ d')], 50)
-  assert.deepEqual(plans.map((known) => [known.steps[0].text, known.at]), [['a', 20], ['c', 50]])
+  plans = mergePlans(plans, [plan('x e', 'x f'), plan('x c', '~ d')], 50)
+  assert.deepEqual(plans.map((known) => [known.steps[0].text, known.at]), [['e', 38], ['c', 50]])
   // The agent returns to the first plan: it is the current one again.
-  plans = mergePlans(plans, [plan('x a', 'x b')], 60)
-  assert.deepEqual(plans.map((known) => known.steps[0].text), ['c', 'a'])
+  plans = mergePlans(plans, [plan('x e', 'x f', '~ g')], 60)
+  assert.deepEqual(plans.map((known) => known.steps[0].text), ['c', 'e'])
+})
+
+test('plans saved apart while unfinished are folded into the plan that followed', () => {
+  const saved = [
+    { steps: plan('x find', 'x report'), at: 1 },
+    { steps: plan('x choose', '~ build', 'check'), at: 2 },
+    { steps: plan('x build', '~ look', 'publish'), at: 3 }
+  ]
+  // The finished plan stays an earlier plan; the rewrite of the unfinished one replaces it.
+  assert.deepEqual(mergePlans(saved, [], 9), [saved[0], saved[2]])
 })
 
 test('keeps the current plan and the five before it', () => {
   let plans = mergePlans([], [], 0)
   for (let i = 0; i < 8; i++) {
-    plans = mergePlans(plans, [plan(`step ${i} a`, `step ${i} b`)], i)
+    plans = mergePlans(plans, [plan(`x step ${i} a`, `x step ${i} b`)], i)
   }
   assert.deepEqual(plans.map((known) => known.at), [2, 3, 4, 5, 6, 7])
 })

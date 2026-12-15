@@ -191,23 +191,23 @@ export function createCards(sources: CardSources): Cards {
    * Keeps the workspace's most recently opened other threads ready, so a switch to one of them
    * shows its card at once. One read at a time, started only after the selected thread's own.
    */
-  function readAhead(selected: Extract<Selected, { kind: 'chat' }>): void {
+  function readAhead(neighbours: readonly Neighbour[], workspacePath: string | null, selectedId: string | null): void {
     if (readingAhead) {
       return
     }
-    const due = selected.neighbours.slice(0, AHEAD_COUNT).find((neighbour) => {
+    const due = neighbours.slice(0, AHEAD_COUNT).find((neighbour) => {
       const known = entries.get(neighbour.sessionId)
       return !known || (known.reading === null && sources.now() - known.readAt >= AHEAD_MS)
     })
     if (!due) {
       return
     }
-    const entry = ensure(due, selected.workspacePath)
+    const entry = ensure(due, workspacePath)
     // Keep the selected thread the most recent one, so reading ahead never pushes it out.
-    const shown = entries.get(selected.sessionId)
-    if (shown) {
-      entries.delete(selected.sessionId)
-      entries.set(selected.sessionId, shown)
+    const shown = selectedId === null ? undefined : entries.get(selectedId)
+    if (shown && selectedId !== null) {
+      entries.delete(selectedId)
+      entries.set(selectedId, shown)
     }
     readingAhead = true
     void refresh(entry, true).finally(() => {
@@ -281,6 +281,15 @@ export function createCards(sources: CardSources): Cards {
   return {
     async get(force = false) {
       const selected = await sources.selected()
+      if (selected.kind === 'remote') {
+        lastGoodAt = sources.now()
+        leave()
+        return {
+          kind: 'none',
+          reason: 'remote',
+          detail: `"${selected.workspace}" runs on another machine, and Orca does not tell this one which chat you have open there.`
+        }
+      }
       if (selected.kind === 'unreadable') {
         // One failed look at Orca's state is not news: keep showing the card for a moment.
         const shown = showing === null ? undefined : entries.get(showing)
@@ -298,16 +307,18 @@ export function createCards(sources: CardSources): Cards {
           detail: selected.detail
         }
       }
+      // A thread just switched to is read again at once: what was read ahead may be old.
+      const switched = showing !== selected.sessionId
       const entry = entryFor(selected)
       const fresh = entry.card.state === 'working' ? WORKING_MS : RESTING_MS
       if (force) {
         // Wait out a read that already runs, then read again so the answer is from now.
         await entry.reading
         await refresh(entry)
-      } else if (entry.readAt === 0 || sources.now() - entry.readAt >= fresh) {
+      } else if (switched || entry.readAt === 0 || sources.now() - entry.readAt >= fresh) {
         void refresh(entry)
       }
-      readAhead(selected)
+      readAhead(selected.neighbours, selected.workspacePath, selected.sessionId)
       return entry.card
     },
     async idle() {

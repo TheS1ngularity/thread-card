@@ -7,24 +7,29 @@ chats at once, you know the moment: you open a thread and scroll up and down to 
 you asked, how far the agent got, and whether it is waiting for you. Thread Card puts that on
 one compact card in the right sidebar. The card follows the thread you select.
 
-![The Thread Card panel showing a thread's state, its plan with a side track, earlier plans, the branch and the last messages](docs/screenshot.png)
+![The Thread Card panel as a timeline: the state, the plan with a side track, the running tool and the last reply at the step in progress, earlier plans and the branch](docs/screenshot.png)
 
 ## What the card shows
 
-- **Title and state.** Working, needs you, or done, and for how long: "Waiting on you for 3h",
-  "Finished 2d ago". Also when the thread was started and when you last had it open.
-- **Waiting on your answer.** The question the agent asked, when one is open.
+The card is a timeline, read from top to bottom:
+
+- **State, then title.** Working, needs you, or done, and for how long: "waiting 12m",
+  "finished 1m ago". A bar under the title has one segment per step of the plan.
+- **You asked.** Your newest message, folded to two lines; click it for the whole text and the
+  messages before it.
+- **The plan.** Each step of the plan is a point on the line: ticked when done, lit where the
+  work is, with side tracks set in under the step they branched from.
+- **Where the work is.** Under the step in progress hang the question the agent is waiting on,
+  the tool it is running, and its newest reply. When the plan is finished, the line ends with
+  "Finished" and that reply.
 - **Last error.** The error the latest turn ended on, when it did.
-- **Progress.** The plan the agent is working through: what is done, what is in progress, what
-  comes next, with side tracks set in under the step they branched from.
-- **Earlier plans.** The plans the thread worked through before the current one, folded away,
-  with the steps that were left open.
 - **A ready-made next message.** Press a step and the message you would likely send next about
-  it is copied to your clipboard.
+  it is copied to your clipboard. A small "Copied" mark shows in the top right corner.
+- **Earlier plans.** The plans the thread worked through before the current one, folded away.
 - **Workspace changes.** The branch, what it changed against the main branch, and how many
-  uncommitted changes there are.
-- **You last asked / Agent last said.** Your newest message and the newest reply, one click
-  away in full.
+  uncommitted changes there are, with when the thread was started and last opened.
+
+A long card scrolls inside the panel.
 
 It works with any agent that Orca runs as a chat, on your machine or on a paired Orca. It uses
 no AI model: everything on the card is read from what Orca and git already know.
@@ -44,7 +49,7 @@ Orca then asks you to approve what the plugin may do. See
 [What you are approving](#what-you-are-approving) before you say yes. After that, open the
 **Thread Card** panel in the right sidebar and select a chat thread.
 
-## The Progress row needs a checklist
+## The plan needs a checklist
 
 Orca's history says which tools an agent ran, but it holds no plan. So Thread Card takes the
 plan from the agent's own words: it shows the newest Markdown checklist the agent wrote in a
@@ -61,13 +66,14 @@ reply.
 - `[x]` is done and `[ ]` is open. `[-]` (dropped) counts as closed.
 - `[~]` is the step in progress. Without one, the first open step counts as in progress.
 - An indented box is a side track: work that branched off the step above it.
-- The count in the row ("1 of 3 done") covers the steps of the plan, not the side tracks.
+- The count by the bar ("1 of 3 done") covers the steps of the plan, not the side tracks.
 - A list needs at least two boxes. A checklist inside a code block is ignored.
 
-When the agent repeats the list with more boxes ticked, the card follows. When the agent
-writes a different list, that becomes the plan and the old one moves to **Earlier plans**. Two
-lists count as the same plan when at least half of the shorter one's steps appear in the
-other, so an agent that rewords most of its steps starts what looks like a new plan. The card
+When the agent repeats the list with more boxes ticked, the card follows. While the plan
+still has open boxes, a new list from the agent is that plan updated, even when its steps are
+reworded, added or dropped. Only once every box of the plan is ticked does a different list
+start a new plan, and the finished one moves to **Earlier plans**. A list that shares at least
+half of its steps with an earlier plan brings that plan back as the current one. The card
 keeps the current plan and the five before it.
 
 Agents do not write checklists unprompted. Add a line like this to your agent instructions
@@ -79,7 +85,8 @@ Agents do not write checklists unprompted. Add a line like this to your agent in
 > Work handed to a helper agent or running in the background is also an indented box under its
 > step, ticked when it reports back.
 
-Without a checklist the row is left out and the rest of the card works as usual.
+Without a checklist the timeline goes straight from your message to the agent's reply, and the
+rest of the card works as usual.
 
 ### Press a step to draft your next message
 
@@ -90,7 +97,7 @@ stands:
 - an open step: move on to it, and say first where the current one stands;
 - a finished step: recap what was done and how it was checked.
 
-The message is copied to your clipboard and shown in the card. Paste it into the chat, edit
+The message is copied to your clipboard. Paste it into the chat, edit
 it, and send it yourself. The messages are fixed templates filled in with the step's text.
 Thread Card never sends anything to an agent.
 
@@ -141,8 +148,9 @@ takes none away.
 
 - **The card follows a switch about a second and a half after the click.** Orca writes down
   the newly selected thread about 1.3 seconds after you click it (measured on Orca 1.4.302),
-  and a plugin cannot see it sooner. A thread that was not read ahead takes half a second
-  more.
+  and a plugin cannot see it sooner. Until then the card still shows the thread you left. Once
+  it sees the switch, the card shows the new title with a loading view while it reads that
+  thread again, usually about half a second, so nothing old is shown as current.
 - **It depends on Orca's private state.** The selected thread comes from a file Orca keeps for
   its own use, not from a supported API. An Orca update can change that file's layout. The
   card then says it cannot tell which thread is selected. It does not guess.
@@ -153,6 +161,10 @@ takes none away.
   Orca's history with a delay, so a new checklist or reply may show a little later.
 - **"Last opened" needs one switch.** It is known once the plugin has seen the thread while
   another one was selected. For the thread that is open when Orca starts, it is left out.
+- **In a workspace on a paired Orca, the card cannot follow your clicks.** Orca keeps which
+  chat is open in such a workspace on that machine, and the copy on this one can be a day old
+  (measured on Orca 1.4.304), and so can its list of tabs. So there the card only says that it
+  cannot follow your clicks.
 - **Workspace changes are local only.** They are shown for workspaces on this machine, not
   for paired machines or WSL.
 - **Chats only.** With a terminal or a file selected, the card says so.
@@ -170,8 +182,8 @@ has run the plugin there yet. If you do, please open an issue and say how it wen
   an issue with that text and your Orca version.
 - **"Could not read this thread".** The Orca CLI did not answer. The refresh button on the
   card tries again.
-- **No Progress row.** The agent has not written a checklist in this thread. See
-  [The Progress row needs a checklist](#the-progress-row-needs-a-checklist).
+- **No steps on the timeline.** The agent has not written a checklist in this thread. See
+  [The plan needs a checklist](#the-plan-needs-a-checklist).
 - **Pressing a step says "Could not copy".** No clipboard tool was found. On Linux, install
   `wl-clipboard`, `xclip` or `xsel`. The message is still shown in the card.
 
@@ -184,7 +196,7 @@ git clone https://github.com/TheS1ngularity/thread-card
 cd thread-card
 orca plugin validate .
 orca plugin test .         # unit tests, with made-up threads
-orca plugin check .        # renders the panel in each state of src/panel.check.ts
+orca plugin check .        # checks the manifest the way Orca loads it
 orca plugin dev watch .    # loads this folder into Orca; Ctrl-C unloads it
 ```
 
@@ -198,7 +210,8 @@ Where things are:
 - `src/draft.ts` writes the next message for a pressed step; `src/clipboard.ts` copies it.
 - `src/cards.ts` decides when to read again and remembers recent threads.
 - `src/worker.ts` wires those together and answers the panel.
-- `src/panel.tsx` draws the card with Orca's own components.
+- `src/view.ts` draws the card as HTML; `src/panel.html` holds its styles and `src/panel.ts`
+  talks to the worker. The panel follows Orca's light or dark theme.
 
 Issues and pull requests are welcome. Please keep the plugin read-only towards threads and
 free of network calls and dependencies, and add a test for what you change.

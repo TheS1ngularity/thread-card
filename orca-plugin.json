@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "thread-card",
   "name": "Thread Card",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "A compact sidebar card for the chat thread you have selected: its state, its plan and earlier plans, what you last asked, what the agent last said, and any question waiting on you.",
   "author": {
     "name": "Cenz0",
@@ -23,8 +23,7 @@
         "id": "thread-card",
         "title": "Thread Card",
         "icon": "agent",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/panel.html"
       }
     ]
   },

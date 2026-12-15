@@ -77,8 +77,9 @@ export type ThreadCard = {
 /** Shown when there is no chat thread to describe. */
 export type NoCard = {
   kind: 'none'
-  /** `not-a-chat`: nothing, a terminal or a file is selected. `unreadable`: Orca's state could not be read. */
-  reason: 'not-a-chat' | 'unreadable'
+  /** `not-a-chat`: nothing, a terminal or a file is selected. `unreadable`: Orca's state could not be read.
+   *  `remote`: a workspace on a paired Orca, whose open chat Orca keeps on that machine only. */
+  reason: 'not-a-chat' | 'unreadable' | 'remote'
   detail: string
 }
 

@@ -84,13 +84,37 @@ export function samePlan(a: readonly Step[], b: readonly Step[]): boolean {
   return short.length > 0 && shared * 2 >= short.length
 }
 
+/** Whether every step of a plan, side tracks included, is ticked or dropped. */
+export function finished(steps: readonly Step[]): boolean {
+  return steps.every((step) => step.status === 'done')
+}
+
+/**
+ * The known plans with each unfinished plan folded into the one after it: a plan the agent
+ * rewrote before finishing it is that plan, updated. Plans saved before 0.4 kept such rewrites
+ * apart, so they are folded when read.
+ */
+function folded(known: readonly Dated[]): Dated[] {
+  const plans: Dated[] = []
+  for (const plan of known) {
+    if (plans.length > 0 && !finished(plans[plans.length - 1].steps)) {
+      plans[plans.length - 1] = { ...plan }
+    } else {
+      plans.push({ ...plan })
+    }
+  }
+  return plans
+}
+
 /**
  * Works the checklists found in a thread, oldest first, into the plans already known for it:
- * a checklist that is a known plan replaces that plan, any other one is a new plan, and the
- * newest checklist found becomes the current plan. Returns the plans oldest first.
+ * a checklist that is a known plan replaces that plan; while the current plan has open steps,
+ * any other checklist is that plan rewritten and replaces it too; only after the current plan
+ * is finished is a different checklist a new plan. The newest checklist found becomes the
+ * current plan. Returns the plans oldest first.
  */
 export function mergePlans(known: readonly Dated[], found: readonly Step[][], now: number): Dated[] {
-  const plans = known.map((plan) => ({ ...plan }))
+  const plans = folded(known)
   found.forEach((steps, index) => {
     // Search from the newest: the plan an agent updates is most often the latest one.
     let at = -1
@@ -98,6 +122,10 @@ export function mergePlans(known: readonly Dated[], found: readonly Step[][], no
       if (samePlan(plans[i].steps, steps)) {
         at = i
       }
+    }
+    // A checklist that shares little with an unfinished plan is that plan, reworded.
+    if (at < 0 && plans.length > 0 && !finished(plans[plans.length - 1].steps)) {
+      at = plans.length - 1
     }
     const changed = at < 0 || JSON.stringify(plans[at].steps) !== JSON.stringify(steps)
     const plan = { steps: [...steps], at: changed ? now : plans[at].at }

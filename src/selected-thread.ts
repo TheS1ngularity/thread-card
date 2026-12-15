@@ -26,6 +26,13 @@ export type Selected =
       /** The workspace's other chats that were opened most recently, newest first. */
       neighbours: Neighbour[]
     }
+  | {
+      /** A workspace on a paired Orca: Orca keeps which of its chats is open, and its list of
+       *  tabs, on that machine only; what this one holds can be a day old, so neither is shown. */
+      kind: 'remote'
+      /** The workspace's folder name. */
+      workspace: string
+    }
   | { kind: 'other'; detail: string }
   | { kind: 'unreadable'; detail: string }
 
@@ -116,10 +123,24 @@ export function pickSelected(part: PartReader): Selected {
   const read =
     places.map((place) => place()).find((candidate) => candidate('tabGroups') !== undefined) ??
     (() => undefined)
+  const tabs = records(read('unifiedTabs'))
+  const chatOf = (item: Record<string, unknown>): Neighbour => ({
+    sessionId: text(item.entityId) ?? '',
+    title: text(item.customLabel) ?? text(item.label) ?? 'Untitled thread',
+    agent: text(item.agentSessionAgent),
+    hostId: text(item.executionHostId) ?? host,
+    startedAt: time(item.createdAt)
+  })
+  const chats = tabs.filter((item) => item.contentType === 'agent-session' && SESSION_ID.test(text(item.entityId) ?? ''))
+  // On a paired Orca, a click on a chat is kept on that machine; what this one holds can be a
+  // day old (measured with Orca 1.4.304), so it is not believed.
+  if (host?.startsWith('runtime:')) {
+    const name = workspace.includes('::') ? workspace.slice(workspace.indexOf('::') + 2) : workspace
+    return { kind: 'remote', workspace: name.split(/[\\/]/).filter(Boolean).pop() ?? name }
+  }
   const groups = records(read('tabGroups'))
   const groupId = read('activeGroupIdByWorktree')
   const group = groups.find((item) => item.id === groupId) ?? (groups.length === 1 ? groups[0] : undefined)
-  const tabs = records(read('unifiedTabs'))
   // Orca also keeps the selected tab per workspace. It is the second choice, for when no tab
   // group names one, and only believed when that tab is still open.
   const perWorkspace = text(read('activeTabIdByWorktree'))
@@ -137,18 +158,11 @@ export function pickSelected(part: PartReader): Selected {
   if (!isChat || !sessionId) {
     return { kind: 'other', detail: 'The selected tab is not a chat thread.' }
   }
-  const neighbours = tabs
-    .filter((item) => item.contentType === 'agent-session' && item.entityId !== sessionId)
-    .filter((item) => SESSION_ID.test(text(item.entityId) ?? '') && time(item.lastFocusedAt) !== null)
+  const neighbours = chats
+    .filter((item) => item.entityId !== sessionId && time(item.lastFocusedAt) !== null)
     .sort((a, b) => (time(b.lastFocusedAt) ?? 0) - (time(a.lastFocusedAt) ?? 0))
     .slice(0, NEIGHBOURS)
-    .map((item) => ({
-      sessionId: text(item.entityId) ?? '',
-      title: text(item.customLabel) ?? text(item.label) ?? 'Untitled thread',
-      agent: text(item.agentSessionAgent),
-      hostId: text(item.executionHostId) ?? host,
-      startedAt: time(item.createdAt)
-    }))
+    .map(chatOf)
   return {
     kind: 'chat',
     neighbours,
