@@ -212,7 +212,7 @@ test('a thread Orca named after the agent is a chat like any other', async () =>
   const picked = pickSelected(
     parts({ [local('tabGroups')]: [{ id: 'g1', activeTabId: tab.id }], [local('unifiedTabs')]: [tab, chatTab] })
   )
-  assert.equal(picked.kind === 'chat' ? picked.sessionId : picked.detail, named)
+  assert.equal(picked.kind === 'chat' ? picked.sessionId : picked.kind, named)
   // The same thread as a neighbour of another one.
   const beside = pickSelected(parts({ [local('unifiedTabs')]: [chatTab, { ...tab, lastFocusedAt: 5 }] }))
   assert.deepEqual(beside.kind === 'chat' ? beside.neighbours.map((item) => item.sessionId) : [], [named])
@@ -234,7 +234,7 @@ test('a thread Orca named after the agent is a chat like any other', async () =>
 test('with no tab named by a tab group, the workspace own record of the selected tab is used', () => {
   const noGroupTab = { [local('tabGroups')]: [{ id: 'g1', activeTabId: null }], [local('activeTabIdByWorktree')]: chatTab.id }
   const picked = pickSelected(parts(noGroupTab))
-  assert.equal(picked.kind === 'chat' ? picked.sessionId : picked.detail, A)
+  assert.equal(picked.kind === 'chat' ? picked.sessionId : picked.kind, A)
   // Two groups and none marked as the active one.
   const split = pickSelected(
     parts({
@@ -243,7 +243,7 @@ test('with no tab named by a tab group, the workspace own record of the selected
       [local('activeTabIdByWorktree')]: chatTab.id
     })
   )
-  assert.equal(split.kind === 'chat' ? split.sessionId : split.detail, A)
+  assert.equal(split.kind === 'chat' ? split.sessionId : split.kind, A)
   // A tab that was closed since is not believed.
   const closed = pickSelected(parts({ ...noGroupTab, [local('unifiedTabs')]: [] }))
   assert.deepEqual(closed, { kind: 'other', detail: 'No chat thread is selected.' })
@@ -995,4 +995,37 @@ test('a storage that cannot be read is never written over', async () => {
   assert.deepEqual((await store.update(A, [plan('x a', '~ b')], false)).steps, plan('x a', '~ b'))
   assert.equal(writes, 1)
   assert.deepEqual(Object.keys(held.plans as object).sort(), [A, B].sort())
+})
+
+test('puts the newest answered question on the card, read beside the history', async () => {
+  const asks: (string | null)[] = []
+  const asked = { state: 'answered' as const, at: 7, items: [{ question: 'Which?', header: null, answer: 'This one' }] }
+  const cards = createCards({
+    selected: async () => chat(A, 'Plan'),
+    history: async () => history(),
+    asked: async (id, host) => (asks.push(`${id}@${host}`), asked),
+    now: () => 1_000
+  })
+  await cards.get()
+  await cards.idle()
+  const card = await cards.get()
+  assert.deepEqual(card.kind === 'thread' && card.asked, asked)
+  assert.deepEqual(asks, [`${A}@local`])
+})
+
+test('a failed answer lookup leaves the rest of the card', async () => {
+  const cards = createCards({
+    selected: async () => chat(A, 'Plan'),
+    history: async () => history({ lastAssistant: 'still here' }),
+    asked: async () => {
+      throw new Error('database locked')
+    },
+    now: () => 1_000
+  })
+  await cards.get()
+  await cards.idle()
+  const card = await cards.get()
+  assert.equal(card.kind === 'thread' && card.asked, null)
+  assert.equal(card.kind === 'thread' && card.lastAssistant, 'still here')
+  assert.equal(card.kind === 'thread' && card.problem, null)
 })

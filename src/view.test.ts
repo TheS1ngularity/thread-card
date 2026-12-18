@@ -136,3 +136,36 @@ test('a workspace on another machine only says why the card cannot follow', () =
   assert.ok(html.includes('&quot;evaluator&quot; runs on another machine.'))
   assert.equal(html.includes('<button'), false)
 })
+
+test('shows the newest question card once answered: each question and its answer', () => {
+  const html = view(samples.answered)
+  assert.ok(html.includes('Last Question · 4m ago'))
+  assert.ok(html.includes('Which date format should the export use?'))
+  assert.ok(html.includes('<path d="M3.5 8.5l3 3 6-7"') && html.includes('<span>Day first, like the page</span></span>'))
+  assert.ok(html.indexOf('Last Question') < html.indexOf('Agent said'))
+})
+
+test('says when the question card was closed without an answer', () => {
+  const html = view(samples.dismissed)
+  assert.ok(html.includes('Last Question · closed without an answer · 1h ago'))
+  assert.ok(!html.includes('class="a"'))
+})
+
+test('a question still waiting is shown as before, not the last answered one', () => {
+  const html = view({ ...samples.answered, state: 'waiting', question: 'A new question?' })
+  assert.ok(html.includes('Waiting on your answer'))
+  assert.ok(!html.includes('Last Question'))
+})
+
+test('escapes questions and answers', () => {
+  const html = view({
+    ...samples.answered,
+    asked: { state: 'answered', at: null, items: [{ question: '<b>q</b>', header: null, answer: '<i>a</i>' }] }
+  })
+  assert.ok(html.includes('&lt;b&gt;q&lt;/b&gt;') && html.includes('&lt;i&gt;a&lt;/i&gt;'))
+  assert.ok(html.includes('>Last Question<'))
+})
+
+test('a switch clears the last answered question', () => {
+  assert.equal(switching(samples.answered).asked, null)
+})

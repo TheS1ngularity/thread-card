@@ -1,8 +1,10 @@
 // The plugin's worker. For `card.get` it only reads: it finds the selected thread in Orca's state
-// file and reads that thread's history with Orca's CLI. The cards live in memory; only each
+// file, reads that thread's history with Orca's CLI, and its newest question card and answers
+// from Orca's chat database. The cards live in memory; only each
 // thread's plan is saved, in the plugin's own storage, so it survives a restart. For
 // `draft.copy` it puts a drafted message on the clipboard. It never sends anything to an agent.
 import type { OrcaWorkerApi } from 'orca/worker'
+import { readAsked } from './answers.ts'
 import { createCards } from './cards.ts'
 import { copyText } from './clipboard.ts'
 import { readChanges } from './git.ts'
@@ -18,6 +20,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     selected: () => readSelected(),
     history: (sessionId, hostId) => readHistory(sessionId, hostId),
     stateSince: (sessionId, hostId) => readStateSince(sessionId, hostId),
+    asked: (sessionId, hostId) => readAsked(sessionId, hostId),
     changes: (path) => readChanges(path),
     plans: createPlanStore(orca.storage),
     changed: (card) => {

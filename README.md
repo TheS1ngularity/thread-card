@@ -22,6 +22,9 @@ The card is a timeline, read from top to bottom:
 - **Where the work is.** Under the step in progress hang the question the agent is waiting on,
   the tool it is running, and its newest reply. When the plan is finished, the line ends with
   "Finished" and that reply.
+- **Your last answer.** Once you answer a question card, the newest one stays there with each
+  question and what you answered: the option you picked or what you typed. A card you closed
+  without answering says so.
 - **Last error.** The error the latest turn ended on, when it did.
 - **A ready-made next message.** Press a step and the message you would likely send next about
   it is copied to your clipboard. A small "Copied" mark shows in the top right corner.
@@ -109,7 +112,7 @@ Orca asks you to approve two things.
 is Orca's widest level, called `trusted-worker`. Thread Card needs it for one reason: Orca has
 no plugin API that says which thread is selected, so the plugin has to read that from a file on
 disk. Code at this level could do anything your account can do, so please read `src/` first. It
-is about 1,900 lines with no dependencies.
+is about 2,400 lines of TypeScript with no dependencies.
 
 **"Store data in the plugin's own storage folder."** Used to remember each thread's plan.
 
@@ -119,6 +122,7 @@ What the code does with that access:
 | --- | --- | --- |
 | Which thread is selected | Orca's own state file (`profile-state.db` in Orca's data folder), opened read-only and closed again | A few times a second while the panel is in view |
 | The selected thread's recent history | Orca's CLI: `orca agent read` and `orca agent show` | Every few seconds while the agent works, less often when it rests |
+| The thread's newest question card and your answers | Orca's own chat database (`agent-session-domain.db` in Orca's data folder), opened read-only for one lookup and closed again | With each read of the history |
 | The four other threads of the workspace you opened most recently | The same two commands, one thread at a time | About every 90 seconds while the panel is in view, so a switch shows at once |
 | The workspace's git changes | Local `git` (`rev-parse`, `diff --shortstat`, `status`) in the workspace folder | About every 15 seconds, for workspaces on this machine |
 
@@ -133,7 +137,7 @@ What it does not do:
   CLI, over the connection Orca already has.
 - It sends nothing to any agent and changes nothing in your threads.
 - It stores no messages. The only text it keeps is the steps of plans, which come from the
-  agent's checklists. Cards are kept in memory and are gone when the plugin stops.
+  agent's checklists. Your answers are read, shown and kept in memory only. Cards are kept in memory and are gone when the plugin stops.
 - It runs programs by their full path only: Orca's own CLI from inside the Orca app, and the
   `git` found on your PATH. A file named `git` inside a workspace is never run.
 - Its git calls take no locks, so they do not get in the way of an agent's git, and git is
@@ -165,6 +169,10 @@ takes none away.
   chat is open in such a workspace on that machine, and the copy on this one can be a day old
   (measured on Orca 1.4.304), and so can its list of tabs. So there the card only says that it
   cannot follow your clicks.
+- **Answers come from Orca's private chat store.** Orca's CLI gives a question's text but not
+  your answer, so the answer is read from the database Orca keeps for its own use. An Orca
+  update can change it; the card then shows no answer and keeps working. Answers show for chats
+  on this machine only, not on a paired Orca, and only for question cards Orca itself shows.
 - **Workspace changes are local only.** They are shown for workspaces on this machine, not
   for paired machines or WSL.
 - **Chats only.** With a terminal or a file selected, the card says so.
@@ -204,6 +212,7 @@ Where things are:
 
 - `src/selected-thread.ts` finds the selected thread in Orca's state.
 - `src/history.ts` reads a thread's history with the Orca CLI and boils it down.
+- `src/answers.ts` finds the newest question card and your answers in Orca's chat database.
 - `src/git.ts` reads the workspace's changes with local git.
 - `src/programs.ts` finds programs by their full path and tidies error texts.
 - `src/plans.ts` keeps each thread's plans in the plugin's storage.

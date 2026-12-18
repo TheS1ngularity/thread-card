@@ -14,6 +14,7 @@ const base: ThreadCard = {
   changes: { branch: 'reports-csv-export', base: 'origin/main', files: 3, added: 126, removed: 8, uncommitted: 2 },
   loading: false,
   question: null,
+  asked: null,
   steps: [
     { text: 'Add the export button to the reports page', status: 'done', depth: 0 },
     { text: 'Write the CSV with the on-screen column order', status: 'done', depth: 0 },
@@ -64,6 +65,29 @@ export const samples = {
     earlierUser: [],
     lastAssistant: null,
     readAt: null
+  },
+  answered: {
+    ...base,
+    asked: {
+      state: 'answered',
+      at: 1_750_000_000_000 - 4 * 60_000,
+      items: [
+        {
+          question: 'The export can include hidden columns too. Should it, or only the columns on screen?',
+          header: 'Columns',
+          answer: 'Only on-screen columns (Recommended)'
+        },
+        { question: 'Which date format should the export use?', header: 'Dates', answer: 'Day first, like the page' }
+      ]
+    }
+  },
+  dismissed: {
+    ...base,
+    asked: {
+      state: 'dismissed',
+      at: 1_750_000_000_000 - 60 * 60_000,
+      items: [{ question: 'Commit the export now?', header: 'Commit', answer: null }]
+    }
   },
   problem: { ...base, problem: 'The Orca CLI printed nothing.' },
   noSteps: { ...base, steps: [] },

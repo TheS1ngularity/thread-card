@@ -161,14 +161,39 @@ function stepButton(step: Step, plan: string, index: number): string {
   return `<button class="step ${step.status}" data-plan="${plan}" data-index="${index}" title="Copy a message about this step"><span>${esc(step.text)}</span></button>`
 }
 
+/** The newest question card once it is settled: each question, and what the person answered. */
+function answeredBlock(thread: ThreadCard, now: number): string {
+  const asked = thread.asked
+  if (!asked || asked.state === 'waiting') {
+    return ''
+  }
+  const when = asked.at === null ? '' : ` · ${ago(asked.at, now)}`
+  const label = asked.state === 'answered' ? `Last Question${when}` : `Last Question · closed without an answer${when}`
+  const pairs = asked.items
+    .map(
+      (item) =>
+        `<div class="pair"><span class="clamp q" style="--lines:3" title="${esc(item.question)}">${esc(item.question)}</span>${
+          item.answer === null ? '' : `<span class="a">${CHECK}<span>${esc(item.answer)}</span></span>`
+        }</div>`
+    )
+    .join('')
+  return `<div class="qa ${asked.state}"><span class="lab">${esc(label)}</span>${pairs}</div>`
+}
+
 /** What hangs under the step where the work is: the question, the running tool, the last reply. */
 function attachment(thread: ThreadCard, tone: Tone, now: number): string {
   const parts: string[] = []
   if (thread.question) {
     const waited = thread.stateSince === null ? '' : ` · ${span(thread.stateSince, now)}`
     parts.push(`<span class="lab">Waiting on your answer${waited}</span><span class="q">${esc(thread.question)}</span>`)
-  } else if (tone === 'warn') {
-    parts.push('<span class="lab">Waiting on you</span>')
+  } else {
+    if (tone === 'warn') {
+      parts.push('<span class="lab">Waiting on you</span>')
+    }
+    const answered = answeredBlock(thread, now)
+    if (answered) {
+      parts.push(answered)
+    }
   }
   if (thread.runningTool) {
     parts.push(`<span class="tool"><span class="spin" aria-hidden="true"></span>Running ${esc(thread.runningTool)}</span>`)
@@ -365,6 +390,7 @@ export function switching(thread: ThreadCard): ThreadCard {
     stateSince: null,
     loading: true,
     question: null,
+    asked: null,
     steps: [],
     earlier: [],
     lastUser: null,

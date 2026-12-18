@@ -52,7 +52,7 @@ function draw(): void {
   }
   drawn = html
   root.innerHTML = html
-  for (const details of root.querySelectorAll<HTMLDetailsElement>('details[data-key]')) {
+  for (const details of Array.from(root.querySelectorAll<HTMLDetailsElement>('details[data-key]'))) {
     details.open = open.has(details.dataset.key ?? '')
   }
 }

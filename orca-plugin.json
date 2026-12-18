@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "thread-card",
   "name": "Thread Card",
-  "version": "0.4.0",
-  "description": "A compact sidebar card for the chat thread you have selected: its state, its plan and earlier plans, what you last asked, what the agent last said, and any question waiting on you.",
+  "version": "0.5.0",
+  "description": "A compact sidebar card for the chat thread you have selected: its state, its plan and earlier plans, what you last asked, what the agent last said, any question waiting on you, and your last answer.",
   "author": {
     "name": "Cenz0",
     "url": "https://github.com/TheS1ngularity"

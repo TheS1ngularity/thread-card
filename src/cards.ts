@@ -2,7 +2,7 @@
 // hands in how to find the selected thread and how to read a history, so tests hand in fakes.
 import type { History } from './history.ts'
 import { createMemoryPlanStore, type PlanStore } from './plans.ts'
-import type { CardState, Changes, ThreadCard } from './protocol.ts'
+import type { Asked, CardState, Changes, ThreadCard } from './protocol.ts'
 import type { Neighbour, Selected } from './selected-thread.ts'
 
 export type CardSources = {
@@ -10,6 +10,8 @@ export type CardSources = {
   history(sessionId: string, hostId: string | null): Promise<History>
   /** When the thread reached its present state; asked only while the agent does not work. */
   stateSince?(sessionId: string, hostId: string | null): Promise<number | null>
+  /** The thread's newest question card and its answers, when it can be read. */
+  asked?(sessionId: string, hostId: string | null): Promise<Asked | null>
   /** The git changes of a workspace folder on this machine. */
   changes?(path: string): Promise<Changes | null>
   /** Where plans are kept across restarts of the plugin; in memory only when left out. */
@@ -89,6 +91,7 @@ export function createCards(sources: CardSources): Cards {
           changes: null,
           loading: true,
           question: null,
+          asked: null,
           steps: [],
           earlier: [],
           lastUser: null,
@@ -235,6 +238,8 @@ export function createCards(sources: CardSources): Cards {
     if (!ahead && path !== null) {
       askGit(path)
     }
+    // Asked beside the history, and never waited on alone: it is a quick local read.
+    const askedFor = quietly(sources.asked?.(sessionId, entry.hostId))
     try {
       const { limited, plans, ...history } = await sources.history(sessionId, entry.hostId)
       // The store works the checklists found into what it knows of the thread: a plan that has
@@ -246,6 +251,7 @@ export function createCards(sources: CardSources): Cards {
         ...history,
         steps,
         earlier,
+        asked: await askedFor,
         agent: history.agent ?? entry.card.agent,
         problem: null
       }

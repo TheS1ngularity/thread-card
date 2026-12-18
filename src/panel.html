@@ -396,6 +396,40 @@
       .bubble .q {
         font-weight: 500;
       }
+      /* The newest question card, once answered */
+      .qa {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .qa:not(:last-child) {
+        padding-bottom: 6px;
+        border-bottom: 1px dashed var(--tc-line);
+      }
+      .qa .lab {
+        color: var(--tc-muted);
+      }
+      .qa .pair {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .qa .a {
+        display: flex;
+        align-items: flex-start;
+        gap: 6px;
+        font-weight: 600;
+      }
+      .qa .a svg {
+        flex: none;
+        width: 13px;
+        height: 13px;
+        margin-top: 2px;
+        color: var(--tc-ok);
+      }
+      .qa.dismissed .lab {
+        color: var(--tc-warn);
+      }
       .bubble .fold .ev {
         margin-bottom: 1px;
       }

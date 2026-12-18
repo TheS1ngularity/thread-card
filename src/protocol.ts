@@ -13,6 +13,19 @@ export type EarlierPlan = {
   at: number
 }
 
+/**
+ * The newest question card the agent showed, with what the person answered. Read from Orca's own
+ * chat store, so only for chats on this machine.
+ */
+export type Asked = {
+  /** `answered`, `dismissed` (closed without an answer), or `waiting` (no answer yet). */
+  state: 'answered' | 'dismissed' | 'waiting'
+  /** Each question of the card, in order. `answer` is the options picked and any text typed. */
+  items: { question: string; header: string | null; answer: string | null }[]
+  /** When it was answered or dismissed (ms since the epoch); null while it waits or when unknown. */
+  at: number | null
+}
+
 /** What the workspace's git checkout has changed. */
 export type Changes = {
   branch: string
@@ -56,6 +69,8 @@ export type ThreadCard = {
   loading: boolean
   /** A question the agent asked that has no answer yet. */
   question: string | null
+  /** The newest question card and its answers; null when there is none or it cannot be read. */
+  asked: Asked | null
   /** The newest checklist the agent wrote in a reply; empty when it wrote none. */
   steps: Step[]
   /** The plans before that one, newest first. */
